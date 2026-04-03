@@ -18,6 +18,16 @@ def _unique_positions(points: Iterable[Point2]) -> Tuple[Point2, ...]:
     return tuple(ordered)
 
 
+def _filter_conflicting_positions(
+    points: Sequence[Point2], blocked: Sequence[Point2], min_distance: float = 2.0
+) -> Tuple[Point2, ...]:
+    filtered = []
+    for point in _unique_positions(points):
+        if all(point.distance_to(other) >= min_distance for other in blocked):
+            filtered.append(point)
+    return tuple(filtered)
+
+
 def partition_production_slots(
     production_slots: Sequence[Point2], barracks_count: int = 10, factory_count: int = 6
 ) -> Tuple[Tuple[Point2, ...], Tuple[Point2, ...], Tuple[Point2, ...]]:
@@ -58,16 +68,51 @@ def build_layout_profile(
 
     production_slots = [slot for slot in _unique_positions(buildings3x3) if slot not in blocked_slots]
     barracks_slots, factory_slots, starport_slots = partition_production_slots(production_slots)
+    blocked_positions = list(wall_depots)
+    if wall_barracks is not None:
+        blocked_positions.append(wall_barracks)
+    blocked_positions.extend(barracks_slots[:1])
+    blocked_positions.extend(factory_slots[:1])
+    blocked_positions.extend(starport_slots[:1])
 
-    return TerranLayoutProfile(
+    bunker_positions = _filter_conflicting_positions(bunker_positions, blocked_positions, min_distance=2.5)
+    turret_positions = _filter_conflicting_positions(turret_positions, blocked_positions, min_distance=2.5)
+
+    profile = TerranLayoutProfile(
         wall_depots=wall_depots,
         wall_barracks=wall_barracks,
         barracks_slots=barracks_slots,
         factory_slots=factory_slots,
         starport_slots=starport_slots,
-        bunker_positions=_unique_positions(bunker_positions),
-        turret_positions=_unique_positions(turret_positions),
+        bunker_positions=bunker_positions,
+        turret_positions=turret_positions,
     )
+    return validate_layout_profile(profile)
+
+
+def validate_layout_profile(profile: TerranLayoutProfile) -> TerranLayoutProfile:
+    errors = []
+    blocked_positions = list(profile.wall_depots)
+    if profile.wall_barracks is not None:
+        blocked_positions.append(profile.wall_barracks)
+
+    early_slots = []
+    early_slots.extend(profile.barracks_slots[:1])
+    early_slots.extend(profile.factory_slots[:1])
+    early_slots.extend(profile.starport_slots[:1])
+    blocked_positions.extend(early_slots)
+
+    for anchor_name, anchors in (("bunker", profile.bunker_positions[:1]), ("turret", profile.turret_positions[:2])):
+        for anchor in anchors:
+            if any(anchor.distance_to(blocked) < 2.5 for blocked in blocked_positions):
+                errors.append(f"{anchor_name}_anchor_conflict")
+                break
+
+    if profile.factory_slots and profile.starport_slots and profile.factory_slots[0].distance_to(profile.starport_slots[0]) < 2:
+        errors.append("factory_starport_overlap")
+
+    profile.reservation_errors = tuple(errors)
+    return profile
 
 
 class TerranLayoutManager(ManagerBase):

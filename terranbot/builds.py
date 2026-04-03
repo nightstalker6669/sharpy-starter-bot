@@ -12,16 +12,20 @@ from sharpy.plans.tactics import PlanCancelBuilding, PlanFinishEnemy, PlanWorker
 from sharpy.plans.tactics.terran import ContinueBuilding, ExecuteAddonSwap, LowerDepots, ManTheBunkers, PlanZoneGatherTerran, Repair
 
 from terranbot.acts import (
+    AdaptiveBioDrop,
     AdaptiveGasControl,
+    AdaptiveMedivacSupport,
     AdaptiveMidgameScout,
     AdaptiveOrbitalControl,
+    AdaptiveTvZHarass,
     AnchoredBuilding,
     LayoutBuildAddon,
     LayoutBuildStructure,
+    WorkerRoleWatchdog,
 )
 from terranbot.intel import AdaptiveTerranIntelManager
 from terranbot.layout import TerranLayoutManager
-from terranbot.strategy import TerranBuildId, TerranPhase, should_commit_attack
+from terranbot.strategy import CombatPosture, TerranBuildId, TerranPhase
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,11 @@ class TerranBuildRegistry:
         self.intel = intel
         self.layout = layout
         self.specs: Dict[TerranBuildId, CanonicalBuildSpec] = {
+            TerranBuildId.HELLION_BANSHEE: CanonicalBuildSpec(
+                TerranBuildId.HELLION_BANSHEE,
+                "Hellion-Banshee",
+                (TerranBuildId.BIO,),
+            ),
             TerranBuildId.TWO_ONE_ONE: CanonicalBuildSpec(
                 TerranBuildId.TWO_ONE_ONE, "2-1-1", (TerranBuildId.BIO, TerranBuildId.MECH)
             ),
@@ -77,9 +86,13 @@ class TerranBuildRegistry:
                 ),
                 AdaptiveOrbitalControl(lambda: self.intel.state),
                 AdaptiveMidgameScout(lambda: self.intel.state),
+                AdaptiveTvZHarass(lambda: self.intel.state),
+                AdaptiveMedivacSupport(lambda: self.intel.state),
+                AdaptiveBioDrop(self.intel, lambda: self.intel.state),
                 Step(None, SpeedMining(), lambda ai: ai.client.game_step > 5),
                 ManTheBunkers(),
                 Repair(),
+                WorkerRoleWatchdog(),
                 ContinueBuilding(),
                 PlanZoneGatherTerran(),
                 Step(lambda _: self.should_attack() and self.intel.state.active_build == TerranBuildId.BIO, bio_attack),
@@ -110,6 +123,7 @@ class TerranBuildRegistry:
 
     def opening_registry(self) -> BuildOrder:
         return BuildOrder(
+            Step(lambda _: self.opening_is(TerranBuildId.HELLION_BANSHEE), self.hellion_banshee_opening()),
             Step(lambda _: self.opening_is(TerranBuildId.TWO_ONE_ONE), self.two_one_one_opening()),
             Step(lambda _: self.opening_is(TerranBuildId.BIO), self.bio_opening()),
             Step(lambda _: self.opening_is(TerranBuildId.MECH), self.mech_opening()),
@@ -125,17 +139,29 @@ class TerranBuildRegistry:
 
     def reaction_package(self) -> BuildOrder:
         return BuildOrder(
-            Step(lambda _: self.intel.state.hold_wall, AnchoredBuilding(UnitTypeId.BUNKER, self.bunker_anchors, 1)),
+            AnchoredBuilding(UnitTypeId.BUNKER, self.bunker_anchors, lambda: self.production().bunkers),
             Step(
-                lambda _: self.intel.enemy_profile.cloak_tech or self.intel.enemy_profile.fast_air,
+                lambda _: self.production().engineering_bays >= 1,
                 GridBuilding(UnitTypeId.ENGINEERINGBAY, 1),
             ),
             Step(
-                lambda _: self.intel.enemy_profile.cloak_tech or self.intel.enemy_profile.fast_air,
-                AnchoredBuilding(UnitTypeId.MISSILETURRET, self.turret_anchors, 2),
+                lambda _: self.production().engineering_bays >= 2,
+                GridBuilding(UnitTypeId.ENGINEERINGBAY, 2),
             ),
-            Step(UnitReady(UnitTypeId.STARPORTTECHLAB, 1), TerranUnit(UnitTypeId.RAVEN, 1, priority=True), skip=lambda _: not self.intel.state.need_detection),
-            Step(lambda _: self.intel.state.need_anti_air, TerranUnit(UnitTypeId.VIKINGFIGHTER, 4, priority=True)),
+            AnchoredBuilding(UnitTypeId.MISSILETURRET, self.turret_anchors, lambda: self.production().missile_turrets),
+            Step(
+                lambda _: self.production().raven_target >= 1,
+                TerranUnit(UnitTypeId.RAVEN, 1, priority=True),
+                skip_until=UnitReady(UnitTypeId.STARPORTTECHLAB, 1),
+            ),
+            Step(
+                lambda _: self.production().viking_target >= 2,
+                TerranUnit(UnitTypeId.VIKINGFIGHTER, 2, priority=True),
+            ),
+            Step(
+                lambda _: self.production().viking_target >= 4,
+                TerranUnit(UnitTypeId.VIKINGFIGHTER, 4, priority=True),
+            ),
         )
 
     def two_one_one_opening(self) -> BuildOrder:
@@ -156,6 +182,48 @@ class TerranBuildRegistry:
             Step(UnitReady(UnitTypeId.FACTORYTECHLAB, 1), TerranUnit(UnitTypeId.SIEGETANK, 1, only_once=True, priority=True)),
             Step(UnitReady(UnitTypeId.STARPORT, 1), TerranUnit(UnitTypeId.MEDIVAC, 2, priority=True)),
             TerranUnit(UnitTypeId.MARINE, 24),
+        )
+
+    def hellion_banshee_opening(self) -> BuildOrder:
+        return BuildOrder(
+            Step(Supply(13), LayoutBuildStructure(UnitTypeId.SUPPLYDEPOT, 1, self.wall_depots, priority=True)),
+            Step(Supply(16), LayoutBuildStructure(UnitTypeId.BARRACKS, 1, self.wall_barracks, priority=True)),
+            StepBuildGas(1, Supply(16)),
+            TerranUnit(UnitTypeId.REAPER, 1, only_once=True, priority=True),
+            Step(None, Expand(2, priority=True), skip=lambda _: self.intel.state.cancel_greed),
+            Step(lambda _: self.intel.state.cancel_greed, CancelBuilding(UnitTypeId.COMMANDCENTER, 1)),
+            Step(Supply(20), LayoutBuildStructure(UnitTypeId.SUPPLYDEPOT, 2, self.wall_depots, priority=True)),
+            BuildGas(2),
+            LayoutBuildStructure(UnitTypeId.FACTORY, 1, self.factory_slots, priority=True),
+            Step(UnitReady(UnitTypeId.FACTORY, 1), LayoutBuildAddon(UnitTypeId.FACTORYREACTOR, UnitTypeId.FACTORY, 1, self.factory_slots)),
+            LayoutBuildStructure(UnitTypeId.STARPORT, 1, self.starport_slots, priority=True),
+            Step(UnitReady(UnitTypeId.STARPORT, 1), LayoutBuildAddon(UnitTypeId.STARPORTTECHLAB, UnitTypeId.STARPORT, 1, self.starport_slots)),
+            Step(UnitReady(UnitTypeId.STARPORT, 1), LayoutBuildStructure(UnitTypeId.STARPORT, 2, self.starport_slots, priority=True)),
+            Step(UnitReady(UnitTypeId.STARPORT, 2), LayoutBuildAddon(UnitTypeId.STARPORTREACTOR, UnitTypeId.STARPORT, 1, self.starport_slots)),
+            Step(
+                lambda _: self.intel.state.phase != TerranPhase.MIDGAME,
+                TerranUnit(UnitTypeId.HELLION, 4, priority=True),
+                skip_until=UnitReady(UnitTypeId.FACTORYREACTOR, 1),
+            ),
+            Step(
+                lambda _: self.intel.state.phase != TerranPhase.MIDGAME and self.intel.enemy_profile.enemy_expansions >= 3,
+                TerranUnit(UnitTypeId.HELLION, 6, priority=True),
+                skip_until=UnitReady(UnitTypeId.FACTORYREACTOR, 1),
+            ),
+            Step(
+                lambda _: self.intel.state.phase != TerranPhase.MIDGAME,
+                TerranUnit(UnitTypeId.BANSHEE, 2, priority=True),
+                skip_until=UnitReady(UnitTypeId.STARPORTTECHLAB, 1),
+            ),
+            Step(
+                lambda _: self.intel.state.phase != TerranPhase.OPENING,
+                TerranUnit(UnitTypeId.MEDIVAC, 2, priority=True),
+                skip_until=UnitReady(UnitTypeId.STARPORTREACTOR, 1),
+            ),
+            Step(UnitReady(UnitTypeId.FACTORY, 1), LayoutBuildStructure(UnitTypeId.BARRACKS, 2, self.barracks_slots, priority=True)),
+            Step(UnitExists(UnitTypeId.BARRACKS, 2), LayoutBuildAddon(UnitTypeId.BARRACKSREACTOR, UnitTypeId.BARRACKS, 1, self.barracks_slots)),
+            TerranUnit(UnitTypeId.MARINE, 20),
+            Step(lambda _: self.intel.state.hold_wall, AnchoredBuilding(UnitTypeId.BUNKER, self.bunker_anchors, 1)),
         )
 
     def bio_opening(self) -> BuildOrder:
@@ -232,19 +300,15 @@ class TerranBuildRegistry:
 
     def bio_macro(self) -> BuildOrder:
         return BuildOrder(
-            LayoutBuildStructure(UnitTypeId.STARPORT, 1, self.starport_slots, priority=True),
-            LayoutBuildAddon(UnitTypeId.STARPORTREACTOR, UnitTypeId.STARPORT, 1, self.starport_slots),
-            Step(Time(6 * 60), LayoutBuildStructure(UnitTypeId.STARPORT, 2, self.starport_slots)),
-            LayoutBuildStructure(UnitTypeId.BARRACKS, 4, self.barracks_slots),
-            Step(Time(6 * 60), LayoutBuildStructure(UnitTypeId.BARRACKS, 6, self.barracks_slots)),
-            LayoutBuildAddon(UnitTypeId.BARRACKSTECHLAB, UnitTypeId.BARRACKS, 1, self.barracks_slots),
-            LayoutBuildAddon(UnitTypeId.BARRACKSREACTOR, UnitTypeId.BARRACKS, 2, self.barracks_slots),
-            Step(Time(6 * 60), LayoutBuildAddon(UnitTypeId.BARRACKSTECHLAB, UnitTypeId.BARRACKS, 2, self.barracks_slots)),
-            Step(Time(6 * 60), LayoutBuildAddon(UnitTypeId.BARRACKSREACTOR, UnitTypeId.BARRACKS, 3, self.barracks_slots)),
+            LayoutBuildStructure(UnitTypeId.STARPORT, lambda: self.production().starports, self.starport_slots, priority=True),
+            LayoutBuildAddon(UnitTypeId.STARPORTREACTOR, UnitTypeId.STARPORT, lambda: self.production().starport_reactors, self.starport_slots),
+            LayoutBuildAddon(UnitTypeId.STARPORTTECHLAB, UnitTypeId.STARPORT, lambda: self.production().starport_techlabs, self.starport_slots),
+            LayoutBuildStructure(UnitTypeId.BARRACKS, lambda: self.production().barracks, self.barracks_slots),
+            LayoutBuildAddon(UnitTypeId.BARRACKSTECHLAB, UnitTypeId.BARRACKS, lambda: self.production().barracks_techlabs, self.barracks_slots),
+            LayoutBuildAddon(UnitTypeId.BARRACKSREACTOR, UnitTypeId.BARRACKS, lambda: self.production().barracks_reactors, self.barracks_slots),
             BuildGas(4),
             Step(lambda _: self.intel.state.take_fast_third, Expand(3, priority=True)),
-            Step(Time(6 * 60), Expand(4)),
-            Step(Time(6 * 60), GridBuilding(UnitTypeId.ENGINEERINGBAY, 2)),
+            Step(lambda _: self.production().take_fourth, Expand(4)),
             Step(UnitReady(UnitTypeId.BARRACKSTECHLAB, 1), Tech(UpgradeId.STIMPACK)),
             Step(UnitReady(UnitTypeId.BARRACKSTECHLAB, 1), Tech(UpgradeId.SHIELDWALL)),
             Step(UnitReady(UnitTypeId.ENGINEERINGBAY, 1), Tech(UpgradeId.TERRANINFANTRYWEAPONSLEVEL1)),
@@ -253,21 +317,23 @@ class TerranBuildRegistry:
             Step(UnitReady(UnitTypeId.ARMORY, 1), Tech(UpgradeId.TERRANINFANTRYWEAPONSLEVEL2)),
             Step(UnitReady(UnitTypeId.ARMORY, 1), Tech(UpgradeId.TERRANINFANTRYARMORSLEVEL2)),
             TerranUnit(UnitTypeId.SIEGETANK, 4, priority=True),
-            TerranUnit(UnitTypeId.MEDIVAC, 8, priority=True),
+            Step(lambda _: self.production().medivac_min >= 2, TerranUnit(UnitTypeId.MEDIVAC, 2, priority=True)),
+            Step(lambda _: self.production().medivac_min >= 4, TerranUnit(UnitTypeId.MEDIVAC, 4, priority=True)),
+            Step(lambda _: self.production().medivac_min >= 6, TerranUnit(UnitTypeId.MEDIVAC, 6, priority=True)),
             TerranUnit(UnitTypeId.MARAUDER, 12, priority=True),
             TerranUnit(UnitTypeId.MARINE, 80),
         )
 
     def mech_macro(self) -> BuildOrder:
         return BuildOrder(
-            LayoutBuildStructure(UnitTypeId.FACTORY, 4, self.factory_slots),
-            LayoutBuildStructure(UnitTypeId.STARPORT, 2, self.starport_slots),
-            LayoutBuildAddon(UnitTypeId.FACTORYTECHLAB, UnitTypeId.FACTORY, 2, self.factory_slots),
-            LayoutBuildAddon(UnitTypeId.FACTORYREACTOR, UnitTypeId.FACTORY, 1, self.factory_slots),
-            LayoutBuildAddon(UnitTypeId.STARPORTREACTOR, UnitTypeId.STARPORT, 1, self.starport_slots),
+            LayoutBuildStructure(UnitTypeId.FACTORY, lambda: self.production().factories, self.factory_slots),
+            LayoutBuildStructure(UnitTypeId.STARPORT, lambda: self.production().starports, self.starport_slots),
+            LayoutBuildAddon(UnitTypeId.FACTORYTECHLAB, UnitTypeId.FACTORY, lambda: self.production().factory_techlabs, self.factory_slots),
+            LayoutBuildAddon(UnitTypeId.FACTORYREACTOR, UnitTypeId.FACTORY, lambda: self.production().factory_reactors, self.factory_slots),
+            LayoutBuildAddon(UnitTypeId.STARPORTREACTOR, UnitTypeId.STARPORT, lambda: self.production().starport_reactors, self.starport_slots),
             BuildGas(6),
             Step(lambda _: self.intel.state.take_fast_third, Expand(3, priority=True)),
-            Step(Time(6 * 60), Expand(4)),
+            Step(lambda _: self.production().take_fourth, Expand(4)),
             GridBuilding(UnitTypeId.ARMORY, 1),
             Step(
                 UnitReady(UnitTypeId.FACTORYTECHLAB, 1),
@@ -288,37 +354,18 @@ class TerranBuildRegistry:
         return self.intel.state.active_build == build_id
 
     def gas_limits(self):
-        state = self.intel.state
-        if state.active_build == TerranBuildId.MECH:
-            return 4, 8
-        if state.opening_build == TerranBuildId.AIR and state.phase == TerranPhase.OPENING:
-            return 3, 6
-        if state.opening_build == TerranBuildId.TWO_ONE_ONE and state.phase == TerranPhase.OPENING:
-            return 2, 4
-        if state.opening_build == TerranBuildId.CC_FIRST and state.phase == TerranPhase.OPENING:
-            return 1, 3
-        if state.need_detection:
-            return 3, 7
-        return 2, 6
+        demand = self.production()
+        return demand.gas_min, demand.gas_max
 
     def should_attack(self) -> bool:
-        state = self.intel.state
-        bio_frontline = self.intel.cache.own({UnitTypeId.MARINE, UnitTypeId.MARAUDER}).amount
-        mech_frontline = self.intel.cache.own(
-            {UnitTypeId.HELLION, UnitTypeId.CYCLONE, UnitTypeId.SIEGETANK, UnitTypeId.SIEGETANKSIEGED}
-        ).amount
-        medivacs = self.intel.cache.own(UnitTypeId.MEDIVAC).amount
+        return self.intel.state.combat_posture in {
+            CombatPosture.MOVE_OUT,
+            CombatPosture.PRESSURE,
+            CombatPosture.FINISH,
+        }
 
-        return should_commit_attack(
-            active_build=state.active_build,
-            phase=state.phase,
-            threat_state=state.threat_state,
-            hold_wall=state.hold_wall,
-            force_attack=state.force_attack,
-            supply_used=self.intel.ai.supply_used,
-            frontline_units=bio_frontline if state.active_build == TerranBuildId.BIO else mech_frontline,
-            medivac_count=medivacs,
-        )
+    def production(self):
+        return self.intel.state.production_demand
 
     def wall_depots(self) -> Sequence[Point2]:
         if not self.layout.ready:
