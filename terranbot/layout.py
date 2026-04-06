@@ -60,6 +60,7 @@ def build_layout_profile(
     wall_barracks: Optional[Point2],
     bunker_positions: Sequence[Point2],
     turret_positions: Sequence[Point2],
+    defensive_mine_positions: Sequence[Point2],
 ) -> TerranLayoutProfile:
     wall_depots = _unique_positions(wall2x2[:3])
     blocked_slots = set(wall2x2)
@@ -77,6 +78,8 @@ def build_layout_profile(
 
     bunker_positions = _filter_conflicting_positions(bunker_positions, blocked_positions, min_distance=2.5)
     turret_positions = _filter_conflicting_positions(turret_positions, blocked_positions, min_distance=2.5)
+    mine_blockers = tuple(blocked_positions) + bunker_positions + turret_positions
+    defensive_mine_positions = _filter_conflicting_positions(defensive_mine_positions, mine_blockers, min_distance=2.25)
 
     profile = TerranLayoutProfile(
         wall_depots=wall_depots,
@@ -86,6 +89,7 @@ def build_layout_profile(
         starport_slots=starport_slots,
         bunker_positions=bunker_positions,
         turret_positions=turret_positions,
+        defensive_mine_positions=defensive_mine_positions,
     )
     return validate_layout_profile(profile)
 
@@ -102,11 +106,17 @@ def validate_layout_profile(profile: TerranLayoutProfile) -> TerranLayoutProfile
     early_slots.extend(profile.starport_slots[:1])
     blocked_positions.extend(early_slots)
 
-    for anchor_name, anchors in (("bunker", profile.bunker_positions[:1]), ("turret", profile.turret_positions[:2])):
+    for anchor_name, anchors in (("bunker", profile.bunker_positions[:1]), ("turret", profile.turret_positions[:4])):
         for anchor in anchors:
             if any(anchor.distance_to(blocked) < 2.5 for blocked in blocked_positions):
                 errors.append(f"{anchor_name}_anchor_conflict")
                 break
+
+    mine_blockers = blocked_positions + list(profile.bunker_positions[:1]) + list(profile.turret_positions[:4])
+    for anchor in profile.defensive_mine_positions[:3]:
+        if any(anchor.distance_to(blocked) < 2.25 for blocked in mine_blockers):
+            errors.append("mine_anchor_conflict")
+            break
 
     if profile.factory_slots and profile.starport_slots and profile.factory_slots[0].distance_to(profile.starport_slots[0]) < 2:
         errors.append("factory_starport_overlap")
@@ -146,9 +156,17 @@ class TerranLayoutManager(ManagerBase):
         turret_positions = [
             main.behind_mineral_position_center,
             natural.behind_mineral_position_center,
+            main.center_location.towards(main.behind_mineral_position_center, 4),
+            natural.center_location.towards(natural.behind_mineral_position_center, 4),
+            natural.center_location.towards(natural.gather_point, 4),
+        ]
+        defensive_mine_positions = [
+            natural.center_location.towards(natural.gather_point, 2.5),
+            main.behind_mineral_position_center.towards(main.center_location, 3.5),
         ]
         if third is not None:
             turret_positions.append(third.behind_mineral_position_center)
+            defensive_mine_positions.append(third.center_location.towards(third.gather_point, 3))
 
         self.profile = build_layout_profile(
             self.building_solver.buildings2x2,
@@ -157,6 +175,7 @@ class TerranLayoutManager(ManagerBase):
             wall_barracks,
             bunker_positions,
             turret_positions,
+            defensive_mine_positions,
         )
 
     async def post_update(self):

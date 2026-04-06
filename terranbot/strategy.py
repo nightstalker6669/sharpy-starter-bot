@@ -13,6 +13,7 @@ class TerranBuildId(Enum):
     HELLION_BANSHEE = "hellion_banshee"
     TWO_ONE_ONE = "2-1-1"
     BIO = "bio"
+    BIO_MINES = "bio_mines"
     MECH = "mech"
     CC_FIRST = "cc_first"
     AIR = "air"
@@ -33,6 +34,7 @@ class ThreatState(Enum):
 class TransitionDecision(Enum):
     NONE = "none"
     BIO = "bio"
+    BIO_MINES = "bio_mines"
     MECH = "mech"
 
 
@@ -92,9 +94,17 @@ class HarassDirective(Enum):
 class ThreatEvidenceKind(Enum):
     WORKER_RUSH = "worker_rush"
     PROXY = "proxy"
+    PROXY_GATEWAY = "proxy_gateway"
+    ONE_BASE_BLINK = "one_base_blink"
+    ORACLE_OPENING = "oracle_opening"
+    DARK_TEMPLAR = "dark_templar"
+    ROBO_MACRO = "robo_macro"
+    FAST_THIRD = "fast_third"
+    SKYTOSS_PIVOT = "skytoss_pivot"
     POOL_FIRST = "pool_first"
     LING_FLOOD = "ling_flood"
     ROACH_BUST = "roach_bust"
+    BANE_HEAVY = "bane_heavy"
     GREEDY_HATCH = "greedy_hatch"
     LAIR_TECH = "lair_tech"
     PRE_SPIRE_SUSPECTED = "pre_spire_suspected"
@@ -102,6 +112,7 @@ class ThreatEvidenceKind(Enum):
     FAST_AIR = "fast_air"
     CLOAK = "cloak"
     TANK_AIR_TVT = "tank_air_tvt"
+    ENEMY_DROP_HARASS = "enemy_drop_harass"
     UNRESOLVED_TECH = "unresolved_tech"
     EARLY_PRESSURE = "early_pressure"
 
@@ -115,6 +126,22 @@ class TvZPlan(Enum):
     LAIR_TECH = "lair tech"
     PRE_SPIRE_SUSPECTED = "pre-spire suspicion"
     SPIRE_MUTA = "spire/muta"
+
+
+class TvPPlan(Enum):
+    UNKNOWN = "unknown"
+    PROXY_GATEWAY = "proxy gateway"
+    ONE_BASE_BLINK = "one-base blink"
+    ORACLE_OPENING = "oracle opening"
+    DARK_TEMPLAR = "dark templar"
+    ROBO_MACRO = "robo macro"
+    FAST_THIRD = "fast third"
+    SKYTOSS_PIVOT = "skytoss pivot"
+
+
+class TvPAirBranch(Enum):
+    DOUBLE_BANSHEE = "double_banshee"
+    BANSHEE_RAVEN = "banshee_raven"
 
 
 @dataclass(frozen=True)
@@ -149,6 +176,9 @@ class ProductionDemand:
     viking_target: int = 0
     banshee_target: int = 0
     tank_target: int = 0
+    widow_mine_target: int = 0
+    defensive_mine_target: int = 0
+    vision_mine_target: int = 0
     marauder_target: int = 0
     marine_target: int = 0
     gas_min: Optional[int] = None
@@ -170,13 +200,16 @@ class EnemyTechProfile:
     ground_flood: bool = False
     early_pressure: bool = False
     tank_air_tvt: bool = False
+    enemy_drop_harass: bool = False
     ling_bane_muta: bool = False
+    bane_heavy: bool = False
     unresolved_tech: bool = False
     pre_spire_suspected: bool = False
     main_tech_stale: bool = False
     enemy_expansions: int = 1
     enemy_gases: int = 0
     tvz_plan: TvZPlan = TvZPlan.UNKNOWN
+    tvp_plan: TvPPlan = TvPPlan.UNKNOWN
     evidence: Tuple[ThreatEvidence, ...] = ()
 
 
@@ -189,6 +222,7 @@ class TerranLayoutProfile:
     starport_slots: Tuple[Point2, ...] = ()
     bunker_positions: Tuple[Point2, ...] = ()
     turret_positions: Tuple[Point2, ...] = ()
+    defensive_mine_positions: Tuple[Point2, ...] = ()
     reservation_errors: Tuple[str, ...] = ()
 
 
@@ -202,6 +236,7 @@ class AdaptiveResponseState:
     cancel_greed: bool = False
     hold_wall: bool = False
     need_detection: bool = False
+    detection_ready: bool = False
     need_anti_air: bool = False
     take_fast_third: bool = False
     transition_to_bio: bool = False
@@ -213,6 +248,8 @@ class AdaptiveResponseState:
     scout_directive: ScoutDirective = ScoutDirective.NONE
     harass_directive: HarassDirective = HarassDirective.NONE
     last_confirmed_scout: str = "No scout confirmation"
+    tvp_plan: TvPPlan = TvPPlan.UNKNOWN
+    starport_branch: TvPAirBranch = TvPAirBranch.DOUBLE_BANSHEE
     next_move_out: str = "Hold position"
     harass_status: str = "Hold harass units"
     muta_safety_ready: bool = False
@@ -222,6 +259,8 @@ class AdaptiveResponseState:
     drop_status: str = "Drop unavailable"
     drop_cooldown_until: float = 0.0
     drop_cargo_size: int = 0
+    defensive_mines_ready: int = 0
+    vision_mines_ready: int = 0
     memory_source: str = "none"
     memory_confidence: float = 0.0
     opening_bias: str = "default"
@@ -258,6 +297,7 @@ BUILD_LABELS = {
     TerranBuildId.HELLION_BANSHEE: "Hellion-Banshee",
     TerranBuildId.TWO_ONE_ONE: "2-1-1",
     TerranBuildId.BIO: "Bio",
+    TerranBuildId.BIO_MINES: "Bio Mines",
     TerranBuildId.MECH: "Mech",
     TerranBuildId.CC_FIRST: "CC First",
     TerranBuildId.AIR: "1-1-1 Banshee",
@@ -289,6 +329,75 @@ def default_opening_for_race(enemy_race: Race) -> TerranBuildId:
     return TerranBuildId.AIR
 
 
+def is_bio_style_build(build_id: Optional[TerranBuildId]) -> bool:
+    return build_id in {TerranBuildId.BIO, TerranBuildId.BIO_MINES}
+
+
+def tvp_air_branch(profile: EnemyTechProfile) -> TvPAirBranch:
+    if profile.enemy_race != Race.Protoss:
+        return TvPAirBranch.DOUBLE_BANSHEE
+    if (
+        profile.proxy
+        or profile.one_base_all_in
+        or profile.fast_air
+        or profile.unresolved_tech
+        or profile.tvp_plan in {
+            TvPPlan.PROXY_GATEWAY,
+            TvPPlan.ONE_BASE_BLINK,
+            TvPPlan.ORACLE_OPENING,
+            TvPPlan.DARK_TEMPLAR,
+            TvPPlan.SKYTOSS_PIVOT,
+        }
+    ):
+        return TvPAirBranch.BANSHEE_RAVEN
+    return TvPAirBranch.DOUBLE_BANSHEE
+
+
+def prefer_bio_mines(profile: EnemyTechProfile, phase: TerranPhase) -> bool:
+    if profile.enemy_race == Race.Protoss:
+        return True
+    if profile.enemy_race == Race.Zerg:
+        if profile.tvz_plan in {TvZPlan.LING_FLOOD, TvZPlan.ROACH_BUST} or profile.bane_heavy:
+            return True
+        if (
+            phase == TerranPhase.MIDGAME
+            and profile.enemy_expansions >= 3
+            and not profile.fast_air
+            and not profile.pre_spire_suspected
+            and profile.tvz_plan not in {TvZPlan.LAIR_TECH, TvZPlan.PRE_SPIRE_SUSPECTED, TvZPlan.SPIRE_MUTA}
+            and not profile.one_base_all_in
+        ):
+            return True
+        return False
+    if profile.enemy_race == Race.Terran:
+        return not profile.tank_air_tvt and (profile.ground_flood or profile.early_pressure or profile.enemy_drop_harass)
+    return False
+
+
+def tvp_detection_ready(
+    profile: EnemyTechProfile,
+    raven_count: int,
+    engineering_bays_ready: int,
+    missile_turrets_ready: int,
+    scan_bank_ready: bool,
+) -> bool:
+    if profile.enemy_race != Race.Protoss:
+        return True
+    if profile.tvp_plan == TvPPlan.DARK_TEMPLAR:
+        return (
+            raven_count >= 1
+            or (engineering_bays_ready >= 1 and missile_turrets_ready >= 4)
+            or (scan_bank_ready and engineering_bays_ready >= 1 and missile_turrets_ready >= 2)
+        )
+    if profile.tvp_plan == TvPPlan.ORACLE_OPENING:
+        return raven_count >= 1 or missile_turrets_ready >= 2 or scan_bank_ready
+    if profile.tvp_plan in {TvPPlan.PROXY_GATEWAY, TvPPlan.ONE_BASE_BLINK}:
+        return raven_count >= 1 or scan_bank_ready
+    if profile.unresolved_tech:
+        return raven_count >= 1 or scan_bank_ready or (engineering_bays_ready >= 1 and missile_turrets_ready >= 2)
+    return True
+
+
 def phase_for_time(time_seconds: float) -> TerranPhase:
     if time_seconds < 4.5 * 60:
         return TerranPhase.OPENING
@@ -313,6 +422,10 @@ def choose_opening(
         )
     ):
         return TerranBuildId.TWO_ONE_ONE
+    if profile.enemy_race == Race.Protoss:
+        if memory_bias is not None and memory_bias.opening_override is not None:
+            return memory_bias.opening_override
+        return default_build
     if profile.worker_rush or profile.proxy or profile.one_base_all_in or profile.ground_flood or profile.early_pressure:
         return TerranBuildId.BIO
     if memory_bias is not None and memory_bias.opening_override is not None:
@@ -323,12 +436,15 @@ def choose_opening(
 def choose_transition(opening_build: TerranBuildId, profile: EnemyTechProfile) -> TransitionDecision:
     if opening_build == TerranBuildId.MECH:
         return TransitionDecision.MECH
+    if prefer_bio_mines(profile, TerranPhase.TRANSITION_WINDOW):
+        return TransitionDecision.BIO_MINES
     if opening_build in {
         TerranBuildId.HELLION_BANSHEE,
         TerranBuildId.TWO_ONE_ONE,
         TerranBuildId.AIR,
         TerranBuildId.BIO,
         TerranBuildId.CC_FIRST,
+        TerranBuildId.BIO_MINES,
     }:
         return TransitionDecision.BIO
     return TransitionDecision.BIO
@@ -337,6 +453,14 @@ def choose_transition(opening_build: TerranBuildId, profile: EnemyTechProfile) -
 def threat_state_for_profile(profile: EnemyTechProfile) -> ThreatState:
     if profile.worker_rush or profile.proxy or profile.one_base_all_in:
         return ThreatState.EMERGENCY
+    if profile.enemy_race == Race.Protoss and profile.tvp_plan in {
+        TvPPlan.PROXY_GATEWAY,
+        TvPPlan.ONE_BASE_BLINK,
+        TvPPlan.ORACLE_OPENING,
+        TvPPlan.DARK_TEMPLAR,
+        TvPPlan.SKYTOSS_PIVOT,
+    }:
+        return ThreatState.DEFENSIVE
     if profile.early_pressure or profile.ground_flood or profile.fast_air or profile.cloak_tech or profile.ling_bane_muta:
         return ThreatState.DEFENSIVE
     return ThreatState.ECONOMIC
@@ -383,7 +507,7 @@ def should_commit_attack(
     if threat_state == ThreatState.EMERGENCY:
         return False
 
-    if active_build == TerranBuildId.BIO:
+    if active_build in {TerranBuildId.BIO, TerranBuildId.BIO_MINES}:
         if hold_wall and supply_used < 145:
             return False
         if frontline_units >= 18 and medivac_count >= 2:
@@ -472,6 +596,23 @@ class IntelController:
             return TvZPlan.POOL_FIRST_PRESSURE
         return TvZPlan.UNKNOWN
 
+    def tvp_plan(self, now: float) -> TvPPlan:
+        if self.has(ThreatEvidenceKind.DARK_TEMPLAR, now):
+            return TvPPlan.DARK_TEMPLAR
+        if self.has(ThreatEvidenceKind.ONE_BASE_BLINK, now):
+            return TvPPlan.ONE_BASE_BLINK
+        if self.has(ThreatEvidenceKind.PROXY_GATEWAY, now):
+            return TvPPlan.PROXY_GATEWAY
+        if self.has(ThreatEvidenceKind.SKYTOSS_PIVOT, now):
+            return TvPPlan.SKYTOSS_PIVOT
+        if self.has(ThreatEvidenceKind.ORACLE_OPENING, now):
+            return TvPPlan.ORACLE_OPENING
+        if self.has(ThreatEvidenceKind.ROBO_MACRO, now):
+            return TvPPlan.ROBO_MACRO
+        if self.has(ThreatEvidenceKind.FAST_THIRD, now):
+            return TvPPlan.FAST_THIRD
+        return TvPPlan.UNKNOWN
+
     def scout_directive(
         self,
         enemy_race: Race,
@@ -515,6 +656,27 @@ class IntelController:
             if main_staleness > 55:
                 return ScoutDirective.TECH_PATH_CHECK
 
+        if enemy_race == Race.Protoss:
+            tech_resolved = self.tvp_plan(now) != TvPPlan.UNKNOWN
+            if self.has(ThreatEvidenceKind.PROXY_GATEWAY, now) and natural_staleness > 12:
+                return ScoutDirective.NATURAL_CHECK
+            if self.has(ThreatEvidenceKind.UNRESOLVED_TECH, now) and now >= 4 * 60 and main_staleness > 22:
+                return ScoutDirective.TECH_PATH_CHECK
+            if not tech_resolved and now >= 4 * 60 and main_staleness > 20:
+                return ScoutDirective.TECH_PATH_CHECK
+            if self.has(ThreatEvidenceKind.FAST_THIRD, now) and third_staleness > 26:
+                return ScoutDirective.THIRD_CHECK
+            if self.has(ThreatEvidenceKind.DARK_TEMPLAR, now) or self.has(ThreatEvidenceKind.ORACLE_OPENING, now):
+                return ScoutDirective.TECH_PATH_CHECK
+            if natural_staleness > 28:
+                return ScoutDirective.NATURAL_CHECK
+            if third_staleness > 45 and self.has(ThreatEvidenceKind.FAST_THIRD, now):
+                return ScoutDirective.THIRD_CHECK
+            if hidden_staleness > 85:
+                return ScoutDirective.HIDDEN_BASE_CHECK
+            if main_staleness > 50:
+                return ScoutDirective.TECH_PATH_CHECK
+
         if scout_bias is not None and scout_bias.pressure_watch and natural_staleness > 30:
             return ScoutDirective.NATURAL_CHECK
         if scout_bias is not None and scout_bias.greed_watch and third_staleness > 40:
@@ -535,6 +697,10 @@ class IntelController:
         if enemy_race == Race.Zerg:
             plan = self.tvz_plan(now)
             if plan != TvZPlan.UNKNOWN:
+                return plan.value
+        if enemy_race == Race.Protoss:
+            plan = self.tvp_plan(now)
+            if plan != TvPPlan.UNKNOWN:
                 return plan.value
         if expansions >= 3:
             return "Greedy third confirmed"
@@ -567,6 +733,12 @@ class ProductionController:
             TvZPlan.PRE_SPIRE_SUSPECTED,
             TvZPlan.SPIRE_MUTA,
         } or profile.pre_spire_suspected
+        tvp_safety = profile.enemy_race == Race.Protoss and profile.tvp_plan in {
+            TvPPlan.PROXY_GATEWAY,
+            TvPPlan.ONE_BASE_BLINK,
+            TvPPlan.ORACLE_OPENING,
+            TvPPlan.DARK_TEMPLAR,
+        }
 
         demand: ProductionDemand
         if opening_build == TerranBuildId.HELLION_BANSHEE and phase == TerranPhase.OPENING:
@@ -602,19 +774,101 @@ class ProductionController:
             )
 
         if opening_build == TerranBuildId.AIR and phase == TerranPhase.OPENING:
+            branch = tvp_air_branch(profile)
+            starports = 1
+            engineering_bays = 0
+            missile_turrets = 0
+            tank_target = 0
+            marine_target = 8
+            bunker_target = 0
+            viking_target = 2 if profile.fast_air else 0
+            starport_techlabs = 1
+            starport_reactors = 0
+            raven_target = 1 if branch == TvPAirBranch.BANSHEE_RAVEN else 0
+            banshee_target = 1 if branch == TvPAirBranch.BANSHEE_RAVEN else 2
+            gas_min = 3
+            gas_max = 6
+            if profile.enemy_race == Race.Protoss:
+                marine_target = 20
+                if profile.tvp_plan in {TvPPlan.PROXY_GATEWAY, TvPPlan.ONE_BASE_BLINK}:
+                    tank_target = 1
+                    bunker_target = 1
+                    marine_target = max(marine_target, 24)
+                    gas_max = min(gas_max, 4)
+                if profile.tvp_plan == TvPPlan.DARK_TEMPLAR:
+                    tank_target = max(tank_target, 1)
+                    bunker_target = max(bunker_target, 1)
+                    marine_target = max(marine_target, 24)
+                    raven_target = max(raven_target, 2 if supply_used >= 60 or now >= 4.5 * 60 else 1)
+                    gas_min = min(gas_min, 2)
+                    gas_max = min(gas_max, 4)
+                if profile.tvp_plan == TvPPlan.DARK_TEMPLAR and (supply_used >= 52 or now >= 3.75 * 60):
+                    engineering_bays = 1
+                    missile_turrets = 4 if townhall_count >= 2 else 2
+                    if supply_used >= 60 or now >= 4.5 * 60:
+                        starports = max(starports, 2)
+                        starport_reactors = max(starport_reactors, 1)
+                elif profile.tvp_plan == TvPPlan.ORACLE_OPENING and (supply_used >= 56 or now >= 4 * 60):
+                    engineering_bays = 1
+                    missile_turrets = 2 if townhall_count >= 2 else 0
+                    bunker_target = max(bunker_target, 1 if posture == CombatPosture.HOLD_WALL else 0)
+                    marine_target = max(marine_target, 22)
+                    gas_max = min(gas_max, 4)
+                elif profile.unresolved_tech and (supply_used >= 48 or now >= 3.5 * 60):
+                    engineering_bays = 1
+                    bunker_target = max(bunker_target, 1 if townhall_count >= 2 or posture == CombatPosture.HOLD_WALL else 0)
+                    missile_turrets = 0
+                    if townhall_count >= 2 and (supply_used >= 56 or now >= 4 * 60):
+                        missile_turrets = 2
+                    if townhall_count >= 2 and (supply_used >= 64 or now >= 4.5 * 60):
+                        missile_turrets = 4
+                    tank_target = max(tank_target, 1)
+                    marine_target = max(marine_target, 24)
+                    raven_target = max(raven_target, 2 if supply_used >= 64 or now >= 4.5 * 60 else 1)
+                    gas_min = min(gas_min, 2)
+                    gas_max = min(gas_max, 4)
+                    if supply_used >= 56 or now >= 4 * 60:
+                        starports = max(starports, 2)
+                        starport_reactors = max(starport_reactors, 1)
+                if profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT:
+                    engineering_bays = max(engineering_bays, 2 if supply_used >= 68 or now >= 5 * 60 else 1)
+                    missile_turrets = max(missile_turrets, 4 if townhall_count >= 2 else 2)
+                    viking_target = max(viking_target, 6 if supply_used >= 68 or now >= 5 * 60 else 4)
+                    if supply_used >= 56 or now >= 4 * 60:
+                        starports = 2
+                        starport_reactors = 1
+                    if supply_used >= 70 or now >= 5 * 60:
+                        starports = 3
+                        starport_reactors = 2
+                elif profile.fast_air:
+                    engineering_bays = max(engineering_bays, 1)
+                    missile_turrets = max(missile_turrets, 2 if townhall_count >= 2 else 0)
+                    viking_target = max(viking_target, 2)
+                    if supply_used >= 56 or now >= 4 * 60:
+                        starports = 2
+                        starport_reactors = 1
             demand = ProductionDemand(
                 barracks=1,
                 factories=1,
-                starports=1,
-                bunkers=1 if profile.early_pressure else 0,
+                starports=starports,
+                engineering_bays=engineering_bays,
+                bunkers=max(
+                    bunker_target,
+                    1 if profile.early_pressure or profile.tvp_plan in {TvPPlan.PROXY_GATEWAY, TvPPlan.ONE_BASE_BLINK} else 0,
+                ),
+                missile_turrets=missile_turrets,
                 barracks_reactors=0,
                 factory_techlabs=1,
-                starport_techlabs=1,
+                starport_techlabs=starport_techlabs,
+                starport_reactors=starport_reactors,
                 medivac_min=0,
-                banshee_target=2,
-                viking_target=2 if profile.fast_air else 0,
-                gas_min=3,
-                gas_max=6,
+                raven_target=raven_target,
+                banshee_target=banshee_target,
+                viking_target=viking_target,
+                tank_target=tank_target,
+                marine_target=marine_target,
+                gas_min=gas_min,
+                gas_max=gas_max,
             )
             return self._apply_memory_bias(
                 demand,
@@ -629,14 +883,17 @@ class ProductionController:
                 memory_bias=memory_bias,
             )
 
-        if active_build == TerranBuildId.BIO:
+        if active_build in {TerranBuildId.BIO, TerranBuildId.BIO_MINES}:
+            is_bio_mines = active_build == TerranBuildId.BIO_MINES
             starports = 1
+            force_starport_reactors = 0
             if (
                 phase != TerranPhase.OPENING
                 or supply_used >= 90
                 or profile.fast_air
                 or profile.ling_bane_muta
                 or opening_build == TerranBuildId.HELLION_BANSHEE
+                or is_bio_mines
             ):
                 starports = 2
             barracks = 3 if phase == TerranPhase.OPENING else 5
@@ -651,6 +908,8 @@ class ProductionController:
                 medivac_min = max(medivac_min, 8)
             if opening_build == TerranBuildId.HELLION_BANSHEE and phase != TerranPhase.OPENING:
                 medivac_min = max(medivac_min, 6 if supply_used >= 85 else 4)
+            gas_min = 2 if phase == TerranPhase.OPENING else 4
+            gas_max = 4 if phase == TerranPhase.OPENING else 8
 
             engineering_bays = 0
             if (
@@ -661,6 +920,19 @@ class ProductionController:
                 engineering_bays = 1
             if supply_used >= 120 or profile.fast_air or profile.tvz_plan == TvZPlan.SPIRE_MUTA:
                 engineering_bays = 2
+            if profile.enemy_race == Race.Protoss:
+                if supply_used >= 78 or profile.tvp_plan in {TvPPlan.ORACLE_OPENING, TvPPlan.DARK_TEMPLAR, TvPPlan.SKYTOSS_PIVOT}:
+                    engineering_bays = max(engineering_bays, 1)
+                if (
+                    supply_used >= 110
+                    or profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT
+                    or (profile.fast_air and supply_used >= 95)
+                ):
+                    engineering_bays = max(engineering_bays, 2)
+                if profile.tvp_plan in {TvPPlan.DARK_TEMPLAR, TvPPlan.ORACLE_OPENING} or (
+                    profile.unresolved_tech and now >= 4 * 60
+                ):
+                    engineering_bays = max(engineering_bays, 1)
 
             barracks_techlabs = 1
             if supply_used >= 90 or anti_air_early:
@@ -672,36 +944,166 @@ class ProductionController:
                 missile_turrets = 2
             if profile.tvz_plan == TvZPlan.SPIRE_MUTA:
                 missile_turrets = 4
+            if profile.enemy_race == Race.Protoss:
+                if profile.tvp_plan == TvPPlan.DARK_TEMPLAR:
+                    missile_turrets = max(missile_turrets, 4 if townhall_count >= 2 else 2)
+                    if townhall_count >= 3 or supply_used >= 100:
+                        missile_turrets = max(missile_turrets, 6)
+                elif profile.tvp_plan == TvPPlan.ORACLE_OPENING and townhall_count >= 2:
+                    missile_turrets = max(missile_turrets, 2)
+                if profile.unresolved_tech and now >= 4 * 60 and townhall_count >= 2:
+                    missile_turrets = max(missile_turrets, 2)
+                if profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT:
+                    missile_turrets = max(missile_turrets, 4 if townhall_count >= 2 else 2)
+                    if townhall_count >= 2 and (supply_used >= 95 or phase != TerranPhase.OPENING):
+                        missile_turrets = max(missile_turrets, 6)
+                    if townhall_count >= 3 or supply_used >= 130:
+                        missile_turrets = max(missile_turrets, 6)
+                elif profile.fast_air and townhall_count >= 3:
+                    missile_turrets = max(missile_turrets, 4)
 
             viking_target = 0
             if profile.enemy_race != Race.Zerg and (profile.fast_air or profile.tank_air_tvt):
                 viking_target = 4
+            if profile.enemy_race == Race.Protoss and profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT:
+                if supply_used < 130:
+                    viking_target = max(viking_target, 6)
+                else:
+                    viking_target = max(viking_target, 8)
+
+            raven_target = 1 if profile.cloak_tech else 0
+            if profile.enemy_race == Race.Protoss and (
+                profile.unresolved_tech
+                or profile.tvp_plan in {
+                    TvPPlan.PROXY_GATEWAY,
+                    TvPPlan.ONE_BASE_BLINK,
+                    TvPPlan.ORACLE_OPENING,
+                    TvPPlan.DARK_TEMPLAR,
+                }
+            ):
+                raven_target = max(raven_target, 1)
+            if profile.enemy_race == Race.Protoss and profile.tvp_plan == TvPPlan.DARK_TEMPLAR:
+                raven_target = max(raven_target, 2)
+                if supply_used < 120:
+                    medivac_min = 0
+            if profile.enemy_race == Race.Protoss and profile.unresolved_tech and now >= 4 * 60 and supply_used < 110:
+                medivac_min = 0
+            if profile.enemy_race == Race.Protoss and profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT:
+                raven_target = max(raven_target, 2 if supply_used >= 90 or phase != TerranPhase.OPENING else 1)
+
+            factories = 2 if is_bio_mines else 1
+            factory_reactors = 1 if is_bio_mines else 0
+            tank_target = 4
+            marauder_target = 12
+            marine_target = 80 if not anti_air_early else 96
+            take_third = posture not in {CombatPosture.HOLD_WALL, CombatPosture.RETREAT} and not profile.one_base_all_in
+            if profile.enemy_race == Race.Protoss:
+                if profile.unresolved_tech:
+                    tank_target = max(tank_target, 2)
+                    marine_target = max(marine_target, 96)
+                    if supply_used >= 64 or now >= 4 * 60:
+                        starports = max(starports, 2)
+                        force_starport_reactors = max(force_starport_reactors, 1)
+                    raven_target = max(raven_target, 2 if supply_used >= 72 or now >= 4.5 * 60 else 1)
+                    if supply_used < 120 and now < 6 * 60:
+                        medivac_min = 0
+                    if now < 6 * 60:
+                        gas_min = min(gas_min, 3)
+                        gas_max = min(gas_max, 4)
+                if profile.tvp_plan in {TvPPlan.PROXY_GATEWAY, TvPPlan.ONE_BASE_BLINK}:
+                    take_third = False
+                    tank_target = max(tank_target, 4)
+                    marine_target = max(marine_target, 96)
+                    gas_max = min(gas_max, 4)
+                elif profile.tvp_plan in {TvPPlan.ORACLE_OPENING, TvPPlan.DARK_TEMPLAR} and supply_used < 100:
+                    take_third = False
+                    tank_target = max(tank_target, 2)
+                    marine_target = max(marine_target, 96)
+                    gas_min = min(gas_min, 3)
+                    gas_max = min(gas_max, 4)
+                elif profile.unresolved_tech and now >= 4 * 60 and supply_used < 95:
+                    take_third = False
+                    tank_target = max(tank_target, 2)
+                    marine_target = max(marine_target, 96)
+                elif profile.tvp_plan == TvPPlan.FAST_THIRD and posture not in {CombatPosture.HOLD_WALL, CombatPosture.RETREAT}:
+                    take_third = True
+                if profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT:
+                    tank_target = max(tank_target, 3)
+                    marine_target = max(marine_target, 112)
+                    starports = max(starports, 3 if supply_used >= 80 or phase != TerranPhase.OPENING else 2)
+                    medivac_min = 0 if supply_used < 130 else min(medivac_min, 2)
+                if is_bio_mines:
+                    marauder_target = 8
+
+            defensive_mine_target = 0
+            vision_mine_target = 0
+            widow_mine_target = 0
+            if is_bio_mines:
+                defensive_mine_target = 2 if townhall_count < 3 else 4
+                vision_mine_target = 0 if townhall_count < 2 else (1 if townhall_count == 2 else 2)
+                if phase == TerranPhase.MIDGAME and posture in {CombatPosture.MOVE_OUT, CombatPosture.PRESSURE, CombatPosture.FINISH} and townhall_count >= 3:
+                    vision_mine_target = 4
+                if profile.enemy_race == Race.Protoss:
+                    if profile.tvp_plan in {TvPPlan.PROXY_GATEWAY, TvPPlan.ONE_BASE_BLINK}:
+                        defensive_mine_target = 4
+                        vision_mine_target = 0
+                    elif profile.tvp_plan in {TvPPlan.ORACLE_OPENING, TvPPlan.DARK_TEMPLAR}:
+                        defensive_mine_target = max(defensive_mine_target, 2)
+                        vision_mine_target = min(vision_mine_target, 1)
+                    elif profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT:
+                        defensive_mine_target = max(defensive_mine_target, 4)
+                        vision_mine_target = max(vision_mine_target, 2)
+                elif profile.enemy_race == Race.Zerg and (
+                    profile.tvz_plan in {TvZPlan.LING_FLOOD, TvZPlan.ROACH_BUST} or profile.bane_heavy
+                ):
+                    defensive_mine_target = max(defensive_mine_target, 4)
+                    vision_mine_target = max(vision_mine_target, 1 if townhall_count >= 2 else 0)
+                elif profile.enemy_race == Race.Terran and (profile.ground_flood or profile.enemy_drop_harass):
+                    defensive_mine_target = max(defensive_mine_target, 4)
+                    vision_mine_target = max(vision_mine_target, 2 if townhall_count >= 3 else 1)
+                widow_mine_target = defensive_mine_target + vision_mine_target
+
+            starport_techlabs = 1 if profile.cloak_tech or opening_build == TerranBuildId.HELLION_BANSHEE or raven_target >= 1 else 0
+            starport_reactors = 1 if not profile.cloak_tech else 0
+            starport_reactors = max(starport_reactors, force_starport_reactors)
+            if profile.enemy_race == Race.Protoss and profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT:
+                starport_techlabs = max(starport_techlabs, 1)
+                if starports >= 3:
+                    starport_reactors = max(starport_reactors, 2)
 
             demand = ProductionDemand(
                 barracks=barracks,
-                factories=1,
+                factories=factories,
                 starports=starports,
                 engineering_bays=engineering_bays,
                 armories=1 if engineering_bays == 2 else 0,
-                bunkers=1 if posture in {CombatPosture.HOLD_WALL, CombatPosture.STABILIZE} else 0,
+                bunkers=1
+                if posture in {CombatPosture.HOLD_WALL, CombatPosture.STABILIZE}
+                or profile.tvp_plan in {TvPPlan.PROXY_GATEWAY, TvPPlan.ONE_BASE_BLINK}
+                else 0,
                 missile_turrets=missile_turrets,
                 barracks_techlabs=barracks_techlabs,
                 barracks_reactors=barracks_reactors,
                 factory_techlabs=1,
-                starport_techlabs=1 if profile.cloak_tech or opening_build == TerranBuildId.HELLION_BANSHEE else 0,
-                starport_reactors=1 if not profile.cloak_tech else 0,
+                factory_reactors=factory_reactors,
+                starport_techlabs=starport_techlabs,
+                starport_reactors=starport_reactors,
                 medivac_min=medivac_min,
-                raven_target=1 if profile.cloak_tech else 0,
+                raven_target=raven_target,
                 viking_target=viking_target,
-                tank_target=4,
-                marauder_target=12,
-                marine_target=80 if not anti_air_early else 96,
-                gas_min=2 if phase == TerranPhase.OPENING else 4,
-                gas_max=4 if phase == TerranPhase.OPENING else 8,
-                take_third=posture not in {CombatPosture.HOLD_WALL, CombatPosture.RETREAT}
-                and not profile.one_base_all_in,
+                tank_target=tank_target,
+                widow_mine_target=widow_mine_target,
+                defensive_mine_target=defensive_mine_target,
+                vision_mine_target=vision_mine_target,
+                marauder_target=marauder_target,
+                marine_target=marine_target,
+                gas_min=gas_min,
+                gas_max=gas_max,
+                take_third=take_third,
                 take_fourth=phase == TerranPhase.MIDGAME and posture in {CombatPosture.PRESSURE, CombatPosture.FINISH},
             )
+            if profile.enemy_race == Race.Protoss and profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT:
+                demand = replace(demand, gas_min=max(demand.gas_min or 0, 5), gas_max=max(demand.gas_max or 0, 8))
             return self._apply_memory_bias(
                 demand,
                 opening_build=opening_build,
@@ -833,7 +1235,7 @@ class ProductionController:
                 TerranBuildId.TWO_ONE_ONE,
             }:
                 marine_target = max(marine_target, 24)
-            if active_build == TerranBuildId.BIO and phase != TerranPhase.OPENING:
+            if active_build in {TerranBuildId.BIO, TerranBuildId.BIO_MINES} and phase != TerranPhase.OPENING:
                 marine_target = max(marine_target, 96)
 
         if prod_bias.safe_anti_air:
@@ -880,11 +1282,15 @@ class CombatController:
         hellion_count: int,
         banshee_count: int,
         medivac_count: int,
-        engineering_bays_ready: int,
-        missile_turrets_ready: int,
-        stim_started: bool,
-        stim_ready: bool,
-        attacking_units: int,
+        tank_count: int = 0,
+        raven_count: int = 0,
+        viking_count: int = 0,
+        engineering_bays_ready: int = 0,
+        missile_turrets_ready: int = 0,
+        scan_bank_ready: bool = False,
+        stim_started: bool = False,
+        stim_ready: bool = False,
+        attacking_units: int = 0,
         now: float = 0.0,
         memory_bias: Optional["MemoryBias"] = None,
     ) -> CombatDecision:
@@ -954,7 +1360,142 @@ class CombatController:
                 muta_safety_ready=safe_vs_muta,
             )
 
-        if active_build == TerranBuildId.BIO:
+        if is_bio_style_build(active_build):
+            if profile.enemy_race == Race.Protoss:
+                detection_ready = tvp_detection_ready(
+                    profile,
+                    raven_count=raven_count,
+                    engineering_bays_ready=engineering_bays_ready,
+                    missile_turrets_ready=missile_turrets_ready,
+                    scan_bank_ready=scan_bank_ready,
+                )
+                if profile.tvp_plan in {TvPPlan.PROXY_GATEWAY, TvPPlan.ONE_BASE_BLINK} and (
+                    tank_count < 1 or medivac_count < 1 or frontline_units < 16 or threat_state != ThreatState.ECONOMIC
+                ):
+                    return CombatDecision(
+                        CombatPosture.STABILIZE if phase != TerranPhase.OPENING else CombatPosture.HOLD_WALL,
+                        False,
+                        False,
+                        "Hold proxy/blink pressure at home",
+                        harass_directive=harass_directive,
+                        harass_status=harass_status,
+                        muta_safety_ready=safe_vs_muta,
+                    )
+
+                if (
+                    profile.tvp_plan in {TvPPlan.DARK_TEMPLAR, TvPPlan.ORACLE_OPENING}
+                    or (profile.unresolved_tech and now >= 4 * 60)
+                ) and not detection_ready:
+                    return CombatDecision(
+                        CombatPosture.STABILIZE,
+                        False,
+                        False,
+                        "Wait for Protoss detection safety",
+                        harass_directive=harass_directive,
+                        harass_status=harass_status,
+                        muta_safety_ready=safe_vs_muta,
+                    )
+
+                if profile.tvp_plan == TvPPlan.DARK_TEMPLAR and raven_count < 1 and missile_turrets_ready < 4:
+                    return CombatDecision(
+                        CombatPosture.STABILIZE,
+                        False,
+                        False,
+                        "Finish DT turret shell before moving out",
+                        harass_directive=harass_directive,
+                        harass_status=harass_status,
+                        muta_safety_ready=safe_vs_muta,
+                    )
+
+                if profile.tvp_plan == TvPPlan.SKYTOSS_PIVOT and (
+                    engineering_bays_ready < 2
+                    or missile_turrets_ready < 4
+                    or viking_count < 6
+                    or frontline_units < 24
+                ):
+                    return CombatDecision(
+                        CombatPosture.STABILIZE,
+                        False,
+                        False,
+                        "Prepare anti-skytoss bio-mine timing",
+                        harass_directive=harass_directive,
+                        harass_status=harass_status,
+                        muta_safety_ready=safe_vs_muta,
+                    )
+
+                if threat_state == ThreatState.DEFENSIVE and frontline_units < 16:
+                    return CombatDecision(
+                        CombatPosture.STABILIZE,
+                        False,
+                        False,
+                        "Stabilize TvP defense",
+                        harass_directive=harass_directive,
+                        harass_status=harass_status,
+                        muta_safety_ready=safe_vs_muta,
+                    )
+
+                if (
+                    profile.tvp_plan == TvPPlan.FAST_THIRD
+                    and stim_started
+                    and medivac_count >= 2
+                    and frontline_units >= 18
+                    and detection_ready
+                ):
+                    return CombatDecision(
+                        CombatPosture.MOVE_OUT,
+                        True,
+                        False,
+                        "Punish fast Protoss third",
+                        harass_directive=harass_directive,
+                        harass_status=harass_status,
+                        muta_safety_ready=safe_vs_muta,
+                    )
+
+                if (
+                    stim_ready
+                    and medivac_count >= 2
+                    and frontline_units >= 20
+                    and detection_ready
+                    and profile.tvp_plan in {TvPPlan.ROBO_MACRO, TvPPlan.FAST_THIRD, TvPPlan.UNKNOWN}
+                    and not profile.one_base_all_in
+                ):
+                    return CombatDecision(
+                        CombatPosture.MOVE_OUT,
+                        True,
+                        False,
+                        "Post-stim TvP pressure",
+                        harass_directive=harass_directive,
+                        harass_status=harass_status,
+                        muta_safety_ready=safe_vs_muta,
+                    )
+
+                if (
+                    stim_started
+                    and medivac_count >= 2
+                    and frontline_units >= 18
+                    and detection_ready
+                    and profile.tvp_plan in {TvPPlan.ROBO_MACRO, TvPPlan.FAST_THIRD}
+                ):
+                    return CombatDecision(
+                        CombatPosture.MOVE_OUT,
+                        True,
+                        False,
+                        "Move out with Protoss tech stabilized",
+                        harass_directive=harass_directive,
+                        harass_status=harass_status,
+                        muta_safety_ready=safe_vs_muta,
+                    )
+
+                return CombatDecision(
+                    CombatPosture.STABILIZE if phase != TerranPhase.OPENING else CombatPosture.HOLD_WALL,
+                    False,
+                    False,
+                    "Wait for Protoss tech and safety",
+                    harass_directive=harass_directive,
+                    harass_status=harass_status,
+                    muta_safety_ready=safe_vs_muta,
+                )
+
             tvz_memory = (
                 memory_bias is not None
                 and memory_bias.source != "none"
@@ -1219,7 +1760,7 @@ class DropController:
     ) -> DropMission:
         feature_enabled = (
             enemy_race == Race.Zerg
-            and active_build == TerranBuildId.BIO
+            and is_bio_style_build(active_build)
             and phase != TerranPhase.OPENING
         )
         target = self._choose_target(profile, combat_posture, main_staleness, third_staleness, outer_staleness)

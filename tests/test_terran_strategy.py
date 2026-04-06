@@ -27,6 +27,8 @@ from terranbot.strategy import (
     ThreatEvidenceKind,
     ThreatState,
     TransitionDecision,
+    TvPAirBranch,
+    TvPPlan,
     TvZPlan,
     build_label,
     choose_opening,
@@ -34,9 +36,12 @@ from terranbot.strategy import (
     default_opening_for_race,
     muta_safety_ready,
     phase_for_time,
+    prefer_bio_mines,
     should_force_attack,
     should_hold_wall,
     should_release_builder,
+    tvp_air_branch,
+    tvp_detection_ready,
 )
 
 
@@ -73,9 +78,9 @@ def test_default_opening_by_race():
     assert default_opening_for_race(Race.Terran) == TerranBuildId.AIR
 
 
-def test_choose_opening_prefers_bio_when_pressure_is_detected():
+def test_choose_opening_keeps_tvp_air_identity_under_live_pressure():
     profile = EnemyTechProfile(enemy_race=Race.Protoss, proxy=True, early_pressure=True)
-    assert choose_opening(TerranBuildId.AIR, profile) == TerranBuildId.BIO
+    assert choose_opening(TerranBuildId.AIR, profile) == TerranBuildId.AIR
 
 
 def test_choose_opening_falls_back_to_two_one_one_on_early_zerg_rush():
@@ -90,7 +95,7 @@ def test_choose_opening_uses_memory_bias_when_live_profile_is_still_neutral():
 
 
 def test_choose_opening_keeps_live_evidence_priority_over_memory_bias():
-    profile = EnemyTechProfile(enemy_race=Race.Protoss, proxy=True, early_pressure=True)
+    profile = EnemyTechProfile(enemy_race=Race.Terran, proxy=True, early_pressure=True)
     memory_bias = MemoryBias(source="matchup", confidence=0.7, opening_override=TerranBuildId.AIR)
     assert choose_opening(TerranBuildId.AIR, profile, memory_bias) == TerranBuildId.BIO
 
@@ -100,14 +105,31 @@ def test_choose_opening_no_longer_auto_selects_cc_first():
     assert choose_opening(TerranBuildId.AIR, profile) == TerranBuildId.AIR
 
 
-def test_choose_transition_narrows_primary_paths_to_bio():
+def test_choose_transition_uses_bio_mines_for_tvp_and_reactive_cases():
     assert (
         choose_transition(TerranBuildId.HELLION_BANSHEE, EnemyTechProfile(enemy_race=Race.Zerg))
         == TransitionDecision.BIO
     )
-    assert choose_transition(TerranBuildId.AIR, EnemyTechProfile(enemy_race=Race.Protoss)) == TransitionDecision.BIO
+    assert choose_transition(TerranBuildId.AIR, EnemyTechProfile(enemy_race=Race.Protoss)) == TransitionDecision.BIO_MINES
     assert choose_transition(TerranBuildId.TWO_ONE_ONE, EnemyTechProfile(enemy_race=Race.Zerg)) == TransitionDecision.BIO
     assert choose_transition(TerranBuildId.CC_FIRST, EnemyTechProfile(enemy_race=Race.Terran)) == TransitionDecision.BIO
+
+
+def test_tvp_air_branch_uses_raven_for_unresolved_oracle_and_dt_paths():
+    assert tvp_air_branch(EnemyTechProfile(enemy_race=Race.Protoss, unresolved_tech=True)) == TvPAirBranch.BANSHEE_RAVEN
+    assert tvp_air_branch(EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.ORACLE_OPENING)) == TvPAirBranch.BANSHEE_RAVEN
+    assert tvp_air_branch(EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.DARK_TEMPLAR)) == TvPAirBranch.BANSHEE_RAVEN
+    assert tvp_air_branch(EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.SKYTOSS_PIVOT, fast_air=True)) == TvPAirBranch.BANSHEE_RAVEN
+    assert tvp_air_branch(EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.FAST_THIRD)) == TvPAirBranch.DOUBLE_BANSHEE
+
+
+def test_prefer_bio_mines_defaults_tvp_and_reacts_in_tvz():
+    assert prefer_bio_mines(EnemyTechProfile(enemy_race=Race.Protoss), TerranPhase.TRANSITION_WINDOW) is True
+    assert prefer_bio_mines(
+        EnemyTechProfile(enemy_race=Race.Zerg, tvz_plan=TvZPlan.LING_FLOOD),
+        TerranPhase.TRANSITION_WINDOW,
+    ) is True
+    assert prefer_bio_mines(EnemyTechProfile(enemy_race=Race.Zerg), TerranPhase.TRANSITION_WINDOW) is False
 
 
 def test_phase_boundaries_match_transition_window():
@@ -255,6 +277,42 @@ def test_intel_controller_keeps_live_tech_evidence_priority_over_memory_scout_bi
         third_staleness=80,
         hidden_staleness=90,
         scout_bias=ScoutBias(greed_watch=True, pressure_watch=True, reason="mixed history"),
+    )
+    assert directive == ScoutDirective.TECH_PATH_CHECK
+
+
+def test_intel_controller_classifies_tvp_plan_with_threat_precedence():
+    controller = IntelController()
+    controller.observe(ThreatEvidenceKind.FAST_THIRD, 180, 120, "Fast Protoss third confirmed")
+    assert controller.tvp_plan(220) == TvPPlan.FAST_THIRD
+
+    controller.observe(ThreatEvidenceKind.ORACLE_OPENING, 220, 120, "Oracle opening confirmed")
+    assert controller.tvp_plan(250) == TvPPlan.ORACLE_OPENING
+
+    controller.observe(ThreatEvidenceKind.DARK_TEMPLAR, 250, 120, "Dark templar tech confirmed")
+    assert controller.tvp_plan(280) == TvPPlan.DARK_TEMPLAR
+
+
+def test_intel_controller_prioritizes_skytoss_pivot_over_earlier_oracle_label():
+    controller = IntelController()
+    controller.observe(ThreatEvidenceKind.ORACLE_OPENING, 220, 120, "Oracle opening confirmed")
+    controller.observe(ThreatEvidenceKind.SKYTOSS_PIVOT, 260, 180, "Skytoss pivot confirmed")
+
+    assert controller.tvp_plan(300) == TvPPlan.SKYTOSS_PIVOT
+
+
+def test_intel_controller_biases_tvp_scouting_to_main_tech_when_unresolved():
+    controller = IntelController()
+    controller.observe(ThreatEvidenceKind.UNRESOLVED_TECH, 260, 45, "Protoss tech unresolved")
+    directive = controller.scout_directive(
+        enemy_race=Race.Protoss,
+        phase=TerranPhase.MIDGAME,
+        now=280,
+        supply_used=84,
+        main_staleness=24,
+        natural_staleness=8,
+        third_staleness=40,
+        hidden_staleness=20,
     )
     assert directive == ScoutDirective.TECH_PATH_CHECK
 
@@ -746,6 +804,334 @@ def test_production_controller_hellion_banshee_hands_off_starport_to_medivacs():
     assert demand.medivac_min >= 4
 
 
+def test_production_controller_tvp_air_opening_switches_to_banshee_raven_safety_branch():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.AIR,
+        phase=TerranPhase.OPENING,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, unresolved_tech=True, tvp_plan=TvPPlan.ORACLE_OPENING),
+        posture=CombatPosture.STABILIZE,
+        supply_used=58,
+        townhall_count=2,
+    )
+
+    assert demand.banshee_target == 1
+    assert demand.raven_target == 1
+    assert demand.tank_target >= 0
+
+
+def test_production_controller_tvp_dark_templar_opening_gets_early_detection_package():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.AIR,
+        phase=TerranPhase.OPENING,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.DARK_TEMPLAR),
+        posture=CombatPosture.HOLD_WALL,
+        supply_used=54,
+        now=230,
+        townhall_count=2,
+    )
+
+    assert demand.raven_target >= 1
+    assert demand.engineering_bays >= 1
+    assert demand.missile_turrets >= 4
+    assert demand.bunkers >= 1
+    assert demand.marine_target >= 24
+
+
+def test_production_controller_tvp_unresolved_opening_forces_shell_before_confirmation():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.AIR,
+        phase=TerranPhase.OPENING,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, unresolved_tech=True),
+        posture=CombatPosture.STABILIZE,
+        supply_used=58,
+        now=245,
+        townhall_count=2,
+    )
+
+    assert demand.engineering_bays >= 1
+    assert demand.missile_turrets >= 2
+    assert demand.starports >= 2
+    assert demand.starport_reactors >= 1
+    assert demand.raven_target >= 1
+    assert demand.marine_target >= 24
+    assert demand.gas_max <= 4
+
+
+def test_production_controller_tvp_skytoss_opening_starts_second_starport_and_vikings():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.AIR,
+        phase=TerranPhase.OPENING,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.SKYTOSS_PIVOT, fast_air=True),
+        posture=CombatPosture.STABILIZE,
+        supply_used=60,
+        now=255,
+        townhall_count=2,
+    )
+
+    assert demand.banshee_target == 1
+    assert demand.raven_target >= 1
+    assert demand.starports >= 2
+    assert demand.starport_reactors >= 1
+    assert demand.viking_target >= 4
+
+
+def test_production_controller_tvp_confirmed_skytoss_opening_escalates_to_third_starport():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.AIR,
+        phase=TerranPhase.OPENING,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.SKYTOSS_PIVOT, fast_air=True),
+        posture=CombatPosture.STABILIZE,
+        supply_used=72,
+        now=305,
+        townhall_count=2,
+    )
+
+    assert demand.starports >= 3
+    assert demand.starport_reactors >= 2
+    assert demand.viking_target >= 6
+    assert demand.missile_turrets >= 4
+
+
+def test_production_controller_tvp_dark_templar_bio_holds_medivacs_for_detection_shell():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.BIO_MINES,
+        phase=TerranPhase.TRANSITION_WINDOW,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.DARK_TEMPLAR, unresolved_tech=True),
+        posture=CombatPosture.STABILIZE,
+        supply_used=96,
+        now=330,
+        townhall_count=2,
+    )
+
+    assert demand.raven_target >= 2
+    assert demand.missile_turrets >= 4
+    assert demand.medivac_min == 0
+
+
+def test_production_controller_tvp_unresolved_bio_keeps_second_starport_and_ravens_online():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.BIO_MINES,
+        phase=TerranPhase.TRANSITION_WINDOW,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, unresolved_tech=True),
+        posture=CombatPosture.STABILIZE,
+        supply_used=80,
+        now=285,
+        townhall_count=2,
+    )
+
+    assert demand.starports >= 2
+    assert demand.starport_reactors >= 1
+    assert demand.raven_target >= 2
+    assert demand.tank_target >= 2
+    assert demand.marine_target >= 96
+    assert demand.medivac_min == 0
+    assert demand.gas_max <= 4
+
+
+def test_production_controller_tvp_skytoss_bio_suppresses_medivacs_for_air_takeover():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.BIO_MINES,
+        phase=TerranPhase.TRANSITION_WINDOW,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.SKYTOSS_PIVOT, fast_air=True, enemy_expansions=2),
+        posture=CombatPosture.STABILIZE,
+        supply_used=112,
+        now=390,
+        townhall_count=2,
+    )
+
+    assert demand.starports >= 3
+    assert demand.viking_target >= 6
+    assert demand.medivac_min == 0
+    assert demand.gas_min >= 5
+
+
+def test_production_controller_bio_mines_adds_second_factory_and_mine_targets():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.BIO_MINES,
+        phase=TerranPhase.TRANSITION_WINDOW,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.FAST_THIRD, enemy_expansions=3),
+        posture=CombatPosture.STABILIZE,
+        supply_used=102,
+        townhall_count=3,
+    )
+
+    assert demand.factories >= 2
+    assert demand.factory_reactors >= 1
+    assert demand.widow_mine_target >= 4
+    assert demand.defensive_mine_target >= 2
+    assert demand.vision_mine_target >= 2
+
+
+def test_production_controller_tvp_skytoss_scales_real_anti_air_package():
+    controller = ProductionController()
+    demand = controller.build_demand(
+        opening_build=TerranBuildId.AIR,
+        active_build=TerranBuildId.BIO_MINES,
+        phase=TerranPhase.MIDGAME,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.SKYTOSS_PIVOT, fast_air=True, enemy_expansions=3),
+        posture=CombatPosture.STABILIZE,
+        supply_used=118,
+        now=500,
+        townhall_count=3,
+    )
+
+    assert demand.starports >= 3
+    assert demand.engineering_bays >= 2
+    assert demand.missile_turrets >= 6
+    assert demand.viking_target >= 6
+    assert demand.raven_target >= 2
+    assert demand.medivac_min <= 6
+
+
+def test_combat_controller_tvp_waits_for_detection_before_move_out():
+    controller = CombatController()
+    decision = controller.evaluate(
+        previous_posture=CombatPosture.STABILIZE,
+        active_build=TerranBuildId.BIO_MINES,
+        opening_build=TerranBuildId.AIR,
+        phase=TerranPhase.TRANSITION_WINDOW,
+        threat_state=ThreatState.DEFENSIVE,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, unresolved_tech=True, tvp_plan=TvPPlan.DARK_TEMPLAR),
+        supply_used=92,
+        frontline_units=18,
+        marine_count=20,
+        hellion_count=0,
+        banshee_count=1,
+        medivac_count=2,
+        tank_count=1,
+        raven_count=0,
+        engineering_bays_ready=0,
+        missile_turrets_ready=0,
+        scan_bank_ready=False,
+        stim_started=True,
+        stim_ready=False,
+        attacking_units=0,
+        now=305,
+    )
+
+    assert decision.posture == CombatPosture.STABILIZE
+    assert "detection" in decision.next_move_out.lower()
+
+
+def test_tvp_detection_ready_for_dark_templar_requires_raven_or_real_shell():
+    profile = EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.DARK_TEMPLAR)
+
+    assert not tvp_detection_ready(profile, raven_count=0, engineering_bays_ready=1, missile_turrets_ready=2, scan_bank_ready=False)
+    assert not tvp_detection_ready(profile, raven_count=0, engineering_bays_ready=0, missile_turrets_ready=0, scan_bank_ready=True)
+    assert tvp_detection_ready(profile, raven_count=1, engineering_bays_ready=0, missile_turrets_ready=0, scan_bank_ready=False)
+    assert tvp_detection_ready(profile, raven_count=0, engineering_bays_ready=1, missile_turrets_ready=4, scan_bank_ready=False)
+    assert tvp_detection_ready(profile, raven_count=0, engineering_bays_ready=1, missile_turrets_ready=2, scan_bank_ready=True)
+
+
+def test_combat_controller_tvp_skytoss_waits_for_vikings_and_turret_shell():
+    controller = CombatController()
+    decision = controller.evaluate(
+        previous_posture=CombatPosture.STABILIZE,
+        active_build=TerranBuildId.BIO_MINES,
+        opening_build=TerranBuildId.AIR,
+        phase=TerranPhase.MIDGAME,
+        threat_state=ThreatState.ECONOMIC,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.SKYTOSS_PIVOT, fast_air=True),
+        supply_used=124,
+        frontline_units=26,
+        marine_count=30,
+        hellion_count=0,
+        banshee_count=1,
+        medivac_count=4,
+        tank_count=2,
+        raven_count=1,
+        viking_count=4,
+        engineering_bays_ready=2,
+        missile_turrets_ready=2,
+        scan_bank_ready=True,
+        stim_started=True,
+        stim_ready=True,
+        attacking_units=0,
+        now=510,
+    )
+
+    assert decision.posture == CombatPosture.STABILIZE
+    assert "anti-skytoss" in decision.next_move_out.lower()
+
+
+def test_combat_controller_tvp_dark_templar_waits_for_shell_without_raven():
+    controller = CombatController()
+    decision = controller.evaluate(
+        previous_posture=CombatPosture.STABILIZE,
+        active_build=TerranBuildId.BIO_MINES,
+        opening_build=TerranBuildId.AIR,
+        phase=TerranPhase.TRANSITION_WINDOW,
+        threat_state=ThreatState.ECONOMIC,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.DARK_TEMPLAR),
+        supply_used=104,
+        frontline_units=24,
+        marine_count=32,
+        hellion_count=0,
+        banshee_count=1,
+        medivac_count=2,
+        tank_count=2,
+        raven_count=0,
+        engineering_bays_ready=1,
+        missile_turrets_ready=2,
+        scan_bank_ready=True,
+        stim_started=True,
+        stim_ready=True,
+        attacking_units=0,
+        now=360,
+    )
+
+    assert decision.posture == CombatPosture.STABILIZE
+    assert "dt turret shell" in decision.next_move_out.lower()
+
+
+def test_combat_controller_tvp_punishes_fast_third_after_safety_clears():
+    controller = CombatController()
+    decision = controller.evaluate(
+        previous_posture=CombatPosture.STABILIZE,
+        active_build=TerranBuildId.BIO_MINES,
+        opening_build=TerranBuildId.AIR,
+        phase=TerranPhase.TRANSITION_WINDOW,
+        threat_state=ThreatState.ECONOMIC,
+        profile=EnemyTechProfile(enemy_race=Race.Protoss, tvp_plan=TvPPlan.FAST_THIRD, enemy_expansions=3),
+        supply_used=100,
+        frontline_units=20,
+        marine_count=24,
+        hellion_count=0,
+        banshee_count=1,
+        medivac_count=2,
+        tank_count=1,
+        raven_count=1,
+        engineering_bays_ready=1,
+        missile_turrets_ready=2,
+        scan_bank_ready=True,
+        stim_started=True,
+        stim_ready=False,
+        attacking_units=0,
+        now=330,
+    )
+
+    assert decision.posture == CombatPosture.MOVE_OUT
+    assert "fast protoss third" in decision.next_move_out.lower()
+
+
 def test_muta_safety_ready_requires_marines_medivacs_ebay_and_turrets():
     profile = EnemyTechProfile(enemy_race=Race.Zerg, pre_spire_suspected=True, tvz_plan=TvZPlan.PRE_SPIRE_SUSPECTED)
     assert muta_safety_ready(profile, marine_count=24, medivac_count=2, engineering_bays_ready=1, missile_turrets_ready=2)
@@ -912,6 +1298,7 @@ def test_layout_profile_keeps_wall_slots_out_of_production_rows():
         wall_barracks=wall_barracks,
         bunker_positions=(Point2((8, 8)),),
         turret_positions=(Point2((12, 12)), Point2((20, 20))),
+        defensive_mine_positions=(Point2((16, 16)), Point2((24, 24))),
     )
 
     combined_slots = set(profile.barracks_slots) | set(profile.factory_slots) | set(profile.starport_slots)
@@ -938,16 +1325,19 @@ def test_validate_layout_profile_detects_anchor_conflicts():
         starport_slots=(Point2((18.5, 10.5)),),
         bunker_positions=(Point2((14.5, 10.5)),),
         turret_positions=(Point2((18.5, 10.5)), Point2((30.5, 30.5))),
+        defensive_mine_positions=(Point2((14.5, 10.5)), Point2((40.5, 40.5))),
     )
 
     validated = validate_layout_profile(profile)
     assert "bunker_anchor_conflict" in validated.reservation_errors
     assert "turret_anchor_conflict" in validated.reservation_errors
+    assert "mine_anchor_conflict" in validated.reservation_errors
 
 
 def test_build_label_uses_human_readable_names():
     assert build_label(TerranBuildId.HELLION_BANSHEE) == "Hellion-Banshee"
     assert build_label(TerranBuildId.AIR) == "1-1-1 Banshee"
+    assert build_label(TerranBuildId.BIO_MINES) == "Bio Mines"
     assert build_label(TerranBuildId.CC_FIRST) == "CC First"
 
 
@@ -957,12 +1347,13 @@ def test_registry_contains_all_canonical_builds():
         TerranBuildId.HELLION_BANSHEE,
         TerranBuildId.TWO_ONE_ONE,
         TerranBuildId.BIO,
+        TerranBuildId.BIO_MINES,
         TerranBuildId.MECH,
         TerranBuildId.CC_FIRST,
         TerranBuildId.AIR,
     }
-    assert registry.specs[TerranBuildId.HELLION_BANSHEE].transitions == (TerranBuildId.BIO,)
-    assert registry.specs[TerranBuildId.AIR].transitions == (TerranBuildId.BIO, TerranBuildId.MECH)
+    assert registry.specs[TerranBuildId.HELLION_BANSHEE].transitions == (TerranBuildId.BIO, TerranBuildId.BIO_MINES)
+    assert registry.specs[TerranBuildId.AIR].transitions == (TerranBuildId.BIO, TerranBuildId.BIO_MINES, TerranBuildId.MECH)
 
 
 def test_registry_can_instantiate_primary_and_secondary_playbooks():
@@ -971,6 +1362,7 @@ def test_registry_can_instantiate_primary_and_secondary_playbooks():
     assert isinstance(registry.hellion_banshee_opening(), BuildOrder)
     assert isinstance(registry.two_one_one_opening(), BuildOrder)
     assert isinstance(registry.bio_opening(), BuildOrder)
+    assert isinstance(registry.bio_mines_macro(), BuildOrder)
     assert isinstance(registry.air_opening(), BuildOrder)
     assert isinstance(registry.mech_opening(), BuildOrder)
     assert isinstance(registry.cc_first_opening(), BuildOrder)

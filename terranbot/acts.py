@@ -23,14 +23,27 @@ from terranbot.strategy import (
     TerranBuildId,
     TerranPhase,
     ThreatState,
+    TvPPlan,
+    is_bio_style_build,
     should_release_builder,
 )
+from terranbot.layout import TerranLayoutManager
 
 CountProvider = Union[int, Callable[[], int]]
 ZERG_TOWNHALLS = {UnitTypeId.HATCHERY, UnitTypeId.LAIR, UnitTypeId.HIVE}
 DROP_HARD_AA_TYPES = {UnitTypeId.MUTALISK, UnitTypeId.HYDRALISK, UnitTypeId.SPORECRAWLER}
 DROP_MARINE_COUNT = 8
 BIO_SUPPORT_TYPES = {UnitTypeId.MARINE, UnitTypeId.MARAUDER, UnitTypeId.SIEGETANK, UnitTypeId.SIEGETANKSIEGED}
+AIR_ESCORT_TYPES = {UnitTypeId.VIKINGFIGHTER, UnitTypeId.VIKINGASSAULT, UnitTypeId.RAVEN}
+MINE_TYPES = {UnitTypeId.WIDOWMINE, UnitTypeId.WIDOWMINEBURROWED}
+
+
+def _unique_positions(points: Sequence[Point2]) -> Tuple[Point2, ...]:
+    ordered: list[Point2] = []
+    for point in points:
+        if point not in ordered:
+            ordered.append(point)
+    return tuple(ordered)
 
 
 def _safe_pending_building_positions(act: ActBase, unit_type: UnitTypeId) -> list[Point2]:
@@ -271,11 +284,13 @@ class AnchoredBuilding(ActBase):
             self._clear_worker()
             return True
 
+        missing_anchor = False
         for anchor in desired_anchors:
             nearby = self.cache.own(self.unit_type).closer_than(5, anchor)
             pending = [position for position in _safe_pending_building_positions(self, self.unit_type) if position.distance_to(anchor) < 5]
             if nearby.exists or pending:
                 continue
+            missing_anchor = True
 
             if not self.knowledge.can_afford(self.unit_type):
                 cost = self.ai._game_data.calculate_ability_cost(self.ai._game_data.units[self.unit_type.value].creation_ability)
@@ -285,20 +300,18 @@ class AnchoredBuilding(ActBase):
 
             worker = self.get_worker_builder(anchor, self.builder_tag)
             if worker is None:
-                self._clear_worker()
-                return False
+                continue
 
             placement = await self.ai.find_placement(self.unit_type, anchor, self.max_distance)
             if placement is None:
-                self._clear_worker()
-                return False
+                continue
             self.roles.set_task(UnitTask.Building, worker)
             self.builder_tag = worker.tag
             worker.build(self.unit_type, placement)
             return False
 
         self._clear_worker()
-        return True
+        return not missing_anchor
 
     def _target_count(self) -> int:
         if callable(self.to_count):
@@ -447,7 +460,7 @@ class AdaptiveMidgameScout(ActBase):
             self.roles.free_units.of_type({UnitTypeId.MARINE}),
         ]
         for candidates in candidate_groups:
-            if state.active_build == TerranBuildId.BIO and candidates.of_type({UnitTypeId.MARINE}).amount > 0 and self.cache.own(UnitTypeId.MARINE).amount <= 24:
+            if is_bio_style_build(state.active_build) and candidates.of_type({UnitTypeId.MARINE}).amount > 0 and self.cache.own(UnitTypeId.MARINE).amount <= 24:
                 continue
             if state.active_build == TerranBuildId.MECH and candidates.of_type({UnitTypeId.HELLION}).amount > 0 and self.cache.own(UnitTypeId.HELLION).amount <= 4:
                 continue
@@ -671,7 +684,7 @@ class AdaptiveMedivacSupport(ActBase):
                 self.roles.clear_task(medivac)
 
         state = self.state_provider()
-        if state.active_build != TerranBuildId.BIO:
+        if not is_bio_style_build(state.active_build):
             return True
 
         cluster = _largest_unit_cluster(self.cache.own(BIO_SUPPORT_TYPES))
@@ -702,6 +715,201 @@ class AdaptiveMedivacSupport(ActBase):
         if should_command:
             self.last_command = self.ai.time
         return True
+
+
+class AdaptiveAirEscort(ActBase):
+    def __init__(
+        self,
+        state_provider: Callable[[], AdaptiveResponseState],
+        interval: float = 1.0,
+        detach_distance: float = 14.0,
+        min_cluster_size: int = 8,
+    ):
+        super().__init__()
+        self.state_provider = state_provider
+        self.interval = interval
+        self.detach_distance = detach_distance
+        self.min_cluster_size = min_cluster_size
+        self.last_command = 0.0
+
+    async def execute(self) -> bool:
+        state = self.state_provider()
+        if not is_bio_style_build(state.active_build):
+            return True
+
+        if not (
+            state.need_anti_air
+            or state.need_detection
+            or state.tvp_plan in {TvPPlan.DARK_TEMPLAR, TvPPlan.SKYTOSS_PIVOT}
+        ):
+            return True
+
+        air_units = list(self.cache.own(AIR_ESCORT_TYPES).ready)
+        if not air_units:
+            return True
+
+        reserved_tags = {unit.tag for unit in self.roles.units(UnitTask.Reserved).of_type(AIR_ESCORT_TYPES)}
+        scouting_tags = {unit.tag for unit in self.roles.units(UnitTask.Scouting).of_type(AIR_ESCORT_TYPES)}
+        for air_unit in air_units:
+            if air_unit.tag in reserved_tags or air_unit.tag in scouting_tags:
+                continue
+            if self.roles.unit_role(air_unit) == UnitTask.Defending:
+                self.roles.clear_task(air_unit)
+
+        cluster = _largest_unit_cluster(self.cache.own(BIO_SUPPORT_TYPES))
+        if len(cluster) < self.min_cluster_size:
+            return True
+
+        cluster_center = _cluster_center(cluster)
+        if cluster_center is None:
+            return True
+
+        escort_point = cluster_center
+        if self.ai.start_location is not None:
+            escort_point = cluster_center.towards(self.ai.start_location, 3)
+
+        should_command = self.ai.time > self.last_command + self.interval
+        for air_unit in air_units:
+            if air_unit.tag in reserved_tags or air_unit.tag in scouting_tags:
+                continue
+
+            nearest_cluster_distance = min(air_unit.distance_to(unit) for unit in cluster)
+            if nearest_cluster_distance <= self.detach_distance:
+                continue
+
+            self.roles.clear_task(air_unit)
+            if should_command:
+                offset = Point2((((air_unit.tag % 5) - 2) * 0.8, ((air_unit.tag % 7) - 3) * 0.6))
+                air_unit.move(escort_point.offset(offset))
+
+        if should_command:
+            self.last_command = self.ai.time
+        return True
+
+
+class AdaptiveMineNetwork(ActBase):
+    def __init__(self, layout: TerranLayoutManager, state_provider: Callable[[], AdaptiveResponseState], interval: float = 0.9):
+        super().__init__()
+        self.layout = layout
+        self.state_provider = state_provider
+        self.interval = interval
+        self.assigned_tags: set[int] = set()
+        self.last_command = 0.0
+
+    async def execute(self) -> bool:
+        state = self.state_provider()
+        mines = list(self.cache.own(MINE_TYPES).ready)
+        if not mines:
+            self._release_missing(set())
+            return True
+
+        if not is_bio_style_build(state.active_build) and state.production_demand.widow_mine_target <= 0:
+            self._release_missing(set())
+            return True
+
+        anchors = self._defensive_anchors(state) + self._vision_anchors(state)
+        if not anchors:
+            self._release_missing(set())
+            return True
+
+        assignments = self._assign_mines(mines, anchors)
+        active_tags: set[int] = set()
+        should_command = self.ai.time > self.last_command + self.interval
+        for mine, anchor in assignments:
+            active_tags.add(mine.tag)
+            self.roles.set_task(UnitTask.Reserved, mine)
+            self.roles.refresh_task(mine)
+            if should_command:
+                self._command_mine(mine, anchor)
+
+        if should_command:
+            self.last_command = self.ai.time
+        self._release_missing(active_tags)
+        return True
+
+    def _assign_mines(self, mines: Sequence[Unit], anchors: Sequence[Point2]) -> list[Tuple[Unit, Point2]]:
+        assigned: list[Tuple[Unit, Point2]] = []
+        used_tags: set[int] = set()
+        for anchor in anchors:
+            candidates = [mine for mine in mines if mine.tag not in used_tags]
+            if not candidates:
+                break
+            mine = min(
+                candidates,
+                key=lambda unit: (unit.tag not in self.assigned_tags, unit.distance_to(anchor)),
+            )
+            assigned.append((mine, anchor))
+            used_tags.add(mine.tag)
+        return assigned
+
+    def _defensive_anchors(self, state: AdaptiveResponseState) -> list[Point2]:
+        target_count = state.production_demand.defensive_mine_target
+        if target_count <= 0:
+            return []
+        anchors: list[Point2] = []
+        if self.layout.ready and self.layout.profile is not None:
+            anchors.extend(self.layout.profile.defensive_mine_positions[:target_count])
+        if anchors:
+            return list(_unique_positions(anchors))[:target_count]
+
+        if len(self.zone_manager.our_zones) > 1:
+            natural = self.zone_manager.our_zones[1]
+            anchors.append(natural.center_location.towards(natural.gather_point, 3))
+        if self.zone_manager.our_zones:
+            main = self.zone_manager.our_zones[0]
+            anchors.append(main.behind_mineral_position_center.towards(main.center_location, 3))
+        if len(self.zone_manager.our_zones) > 2:
+            third = self.zone_manager.our_zones[2]
+            anchors.append(third.center_location.towards(third.gather_point, 3))
+        return list(_unique_positions(anchors))[:target_count]
+
+    def _vision_anchors(self, state: AdaptiveResponseState) -> list[Point2]:
+        target_count = state.production_demand.vision_mine_target
+        if target_count <= 0:
+            return []
+
+        anchors: list[Point2] = []
+        anchors.extend([tower.position for tower in self.ai.watchtowers])
+
+        if len(self.zone_manager.our_zones) > 1 and len(self.zone_manager.enemy_expansion_zones) > 1:
+            natural = self.zone_manager.our_zones[1]
+            enemy_natural = self.zone_manager.enemy_expansion_zones[1]
+            anchors.append(
+                natural.center_location.towards(
+                    enemy_natural.center_location,
+                    min(18, natural.center_location.distance_to(enemy_natural.center_location) * 0.45),
+                )
+            )
+
+        anchors.append(self.ai.game_info.map_center)
+
+        if len(self.zone_manager.enemy_expansion_zones) > 2:
+            enemy_third = self.zone_manager.enemy_expansion_zones[2]
+            anchors.append(enemy_third.center_location.towards(enemy_third.gather_point, 4))
+
+        outer_zone = _outer_enemy_zone(self.zone_manager, self.ai.time)
+        if outer_zone is not None:
+            anchors.append(outer_zone.center_location.towards(outer_zone.gather_point, 4))
+
+        return list(_unique_positions(anchors))[:target_count]
+
+    def _command_mine(self, mine: Unit, anchor: Point2):
+        if mine.type_id == UnitTypeId.WIDOWMINEBURROWED and mine.distance_to(anchor) > 2.5:
+            mine(AbilityId.BURROWUP_WIDOWMINE)
+            return
+        if mine.distance_to(anchor) > 1.25:
+            mine.move(anchor)
+            return
+        if mine.type_id == UnitTypeId.WIDOWMINE:
+            mine(AbilityId.BURROWDOWN_WIDOWMINE)
+
+    def _release_missing(self, active_tags: set[int]):
+        for tag in set(self.assigned_tags):
+            if tag in active_tags:
+                continue
+            self.roles.clear_task(tag)
+            self.assigned_tags.discard(tag)
+        self.assigned_tags.update(active_tags)
 
 
 class AdaptiveBioDrop(ActBase):
@@ -1081,6 +1289,37 @@ class AdaptiveBioDrop(ActBase):
         for tag in set(self.marine_tags):
             self.roles.clear_task(tag)
         self.marine_tags.clear()
+
+
+class AdaptiveStarportQueueControl(ActBase):
+    def __init__(self, medivac_allowed_provider: Callable[[], bool]):
+        super().__init__()
+        self.medivac_allowed_provider = medivac_allowed_provider
+
+    async def execute(self) -> bool:
+        if self.medivac_allowed_provider():
+            return True
+
+        medivac_ability = self.ai._game_data.units[UnitTypeId.MEDIVAC.value].creation_ability
+        for starport in self.cache.own(UnitTypeId.STARPORT).ready:
+            if not starport.orders:
+                continue
+            if any(self._is_medivac_order(order, medivac_ability) for order in starport.orders):
+                starport(AbilityId.CANCEL)
+        return True
+
+    @staticmethod
+    def _is_medivac_order(order, medivac_ability) -> bool:
+        ability_id = getattr(order.ability, "id", None)
+        exact_id = getattr(order.ability, "exact_id", None)
+        id_name = getattr(ability_id, "name", "")
+        exact_name = getattr(exact_id, "name", "")
+        return (
+            ability_id == medivac_ability.id
+            or exact_id == getattr(medivac_ability, "exact_id", None)
+            or "MEDIVAC" in id_name
+            or "MEDIVAC" in exact_name
+        )
 
 
 class AdaptiveOrbitalControl(ActBase):

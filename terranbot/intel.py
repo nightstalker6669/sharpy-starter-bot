@@ -30,15 +30,21 @@ from terranbot.strategy import (
     ThreatEvidenceKind,
     ThreatState,
     TransitionDecision,
+    TvPAirBranch,
+    TvPPlan,
     TvZPlan,
     build_label,
     choose_opening,
     choose_transition,
     default_opening_for_race,
     drop_target_label,
+    is_bio_style_build,
     muta_safety_ready,
     phase_for_time,
+    prefer_bio_mines,
     threat_state_for_profile,
+    tvp_air_branch,
+    tvp_detection_ready,
 )
 
 TERRAN_TOWNHALLS: Set[UnitTypeId] = {
@@ -116,20 +122,24 @@ class AdaptiveTerranIntelManager(ManagerBase):
             self.opening_build = default_build
             self.active_build = default_build
 
-        if self.opening_build in {TerranBuildId.BIO, TerranBuildId.MECH}:
-            self.transition_decision = (
-                TransitionDecision.BIO if self.opening_build == TerranBuildId.BIO else TransitionDecision.MECH
-            )
+        if self.opening_build == TerranBuildId.MECH:
+            self.transition_decision = TransitionDecision.MECH
             self.transition_locked = True
-            self.active_build = self.opening_build
-        elif phase == TerranPhase.TRANSITION_WINDOW and not self.transition_locked:
-            self.transition_decision = choose_transition(self.opening_build, self.enemy_profile)
-            self.active_build = (
-                TerranBuildId.MECH if self.transition_decision == TransitionDecision.MECH else TerranBuildId.BIO
-            )
-            self.transition_locked = True
-        elif self.transition_locked and self.transition_decision == TransitionDecision.BIO:
-            self.active_build = TerranBuildId.BIO
+            self.active_build = TerranBuildId.MECH
+        else:
+            if phase == TerranPhase.OPENING and not self.transition_locked:
+                self.active_build = self.opening_build
+            elif phase != TerranPhase.OPENING and not self.transition_locked:
+                self.transition_decision = choose_transition(self.opening_build, self.enemy_profile)
+                self.transition_locked = True
+
+            if self.transition_locked:
+                if self.transition_decision == TransitionDecision.MECH:
+                    self.active_build = TerranBuildId.MECH
+                elif prefer_bio_mines(self.enemy_profile, phase) or self.transition_decision == TransitionDecision.BIO_MINES:
+                    self.active_build = TerranBuildId.BIO_MINES
+                else:
+                    self.active_build = TerranBuildId.BIO
 
         threat_state = threat_state_for_profile(self.enemy_profile)
         cancel_greed = threat_state != ThreatState.ECONOMIC
@@ -166,8 +176,12 @@ class AdaptiveTerranIntelManager(ManagerBase):
         banshees = self.cache.own(UnitTypeId.BANSHEE).amount
         medivacs = self.cache.own(UnitTypeId.MEDIVAC).amount
         ready_medivacs = self.cache.own(UnitTypeId.MEDIVAC).ready.amount
+        tanks = self.cache.own({UnitTypeId.SIEGETANK, UnitTypeId.SIEGETANKSIEGED}).amount
+        ravens = self.cache.own(UnitTypeId.RAVEN).amount
+        vikings = self.cache.own({UnitTypeId.VIKINGFIGHTER, UnitTypeId.VIKINGASSAULT}).amount
         engineering_bays = self.cache.own(UnitTypeId.ENGINEERINGBAY).ready.amount
         missile_turrets = self.cache.own(UnitTypeId.MISSILETURRET).ready.amount
+        scan_bank_ready = self.ai.structures(UnitTypeId.ORBITALCOMMAND).ready.filter(lambda unit: unit.energy >= 50).exists
         free_marines = self.roles.free_units.of_type({UnitTypeId.MARINE}).amount
         main_staleness = self._zone_staleness(0)
         third_staleness = self._zone_staleness(2)
@@ -181,13 +195,17 @@ class AdaptiveTerranIntelManager(ManagerBase):
             threat_state=threat_state,
             profile=self.enemy_profile,
             supply_used=self.ai.supply_used,
-            frontline_units=bio_frontline if self.active_build == TerranBuildId.BIO else mech_frontline,
+            frontline_units=bio_frontline if is_bio_style_build(self.active_build) else mech_frontline,
             marine_count=marines,
             hellion_count=hellions,
             banshee_count=banshees,
             medivac_count=medivacs,
+            tank_count=tanks,
+            raven_count=ravens,
+            viking_count=vikings,
             engineering_bays_ready=engineering_bays,
             missile_turrets_ready=missile_turrets,
+            scan_bank_ready=scan_bank_ready,
             stim_started=self.ai.already_pending_upgrade(UpgradeId.STIMPACK) > 0,
             stim_ready=UpgradeId.STIMPACK in self.ai.state.upgrades,
             attacking_units=self.roles.attacking_units.amount,
@@ -201,13 +219,17 @@ class AdaptiveTerranIntelManager(ManagerBase):
             threat_state=threat_state,
             profile=self.enemy_profile,
             supply_used=self.ai.supply_used,
-            frontline_units=bio_frontline if self.active_build == TerranBuildId.BIO else mech_frontline,
+            frontline_units=bio_frontline if is_bio_style_build(self.active_build) else mech_frontline,
             marine_count=marines,
             hellion_count=hellions,
             banshee_count=banshees,
             medivac_count=medivacs,
+            tank_count=tanks,
+            raven_count=ravens,
+            viking_count=vikings,
             engineering_bays_ready=engineering_bays,
             missile_turrets_ready=missile_turrets,
+            scan_bank_ready=scan_bank_ready,
             stim_started=self.ai.already_pending_upgrade(UpgradeId.STIMPACK) > 0,
             stim_ready=UpgradeId.STIMPACK in self.ai.state.upgrades,
             attacking_units=self.roles.attacking_units.amount,
@@ -239,7 +261,11 @@ class AdaptiveTerranIntelManager(ManagerBase):
         )
         self._log_memory_production(baseline_production_demand, production_demand, memory_bias)
 
-        need_detection = self.enemy_profile.cloak_tech or self.enemy_profile.unresolved_tech
+        need_detection = (
+            self.enemy_profile.cloak_tech
+            or self.enemy_profile.unresolved_tech
+            or self.enemy_profile.tvp_plan == TvPPlan.DARK_TEMPLAR
+        )
         need_anti_air = (
             self.enemy_profile.fast_air
             or self.enemy_profile.cloak_tech
@@ -247,6 +273,7 @@ class AdaptiveTerranIntelManager(ManagerBase):
             or self.enemy_profile.ling_bane_muta
             or self.enemy_profile.pre_spire_suspected
             or self.enemy_profile.tvz_plan in {TvZPlan.LAIR_TECH, TvZPlan.PRE_SPIRE_SUSPECTED}
+            or self.enemy_profile.tvp_plan in {TvPPlan.ORACLE_OPENING, TvPPlan.SKYTOSS_PIVOT}
         )
         hold_wall = combat.posture == CombatPosture.HOLD_WALL
         take_fast_third = production_demand.take_third and not cancel_greed and not hold_wall
@@ -272,6 +299,14 @@ class AdaptiveTerranIntelManager(ManagerBase):
             and (self.enemy_profile.main_tech_stale or self.enemy_profile.unresolved_tech)
         ):
             combined_muta_safety = anti_air_package_ready
+        detection_ready = tvp_detection_ready(
+            self.enemy_profile,
+            raven_count=ravens,
+            engineering_bays_ready=engineering_bays,
+            missile_turrets_ready=missile_turrets,
+            scan_bank_ready=scan_bank_ready,
+        )
+        defensive_mines_ready, vision_mines_ready = self._mine_role_counts()
         baseline_drop_mission = self.drop_controller.evaluate(
             current_mission=self.drop_mission,
             enemy_race=self.ai.enemy_race,
@@ -282,7 +317,7 @@ class AdaptiveTerranIntelManager(ManagerBase):
             profile=self.enemy_profile,
             now=self.ai.time,
             total_marines=marines,
-            frontline_units=bio_frontline if self.active_build == TerranBuildId.BIO else mech_frontline,
+            frontline_units=bio_frontline if is_bio_style_build(self.active_build) else mech_frontline,
             free_marines=free_marines,
             ready_medivacs=ready_medivacs,
             home_under_attack=home_under_attack,
@@ -302,7 +337,7 @@ class AdaptiveTerranIntelManager(ManagerBase):
             profile=self.enemy_profile,
             now=self.ai.time,
             total_marines=marines,
-            frontline_units=bio_frontline if self.active_build == TerranBuildId.BIO else mech_frontline,
+            frontline_units=bio_frontline if is_bio_style_build(self.active_build) else mech_frontline,
             free_marines=free_marines,
             ready_medivacs=ready_medivacs,
             home_under_attack=home_under_attack,
@@ -328,15 +363,17 @@ class AdaptiveTerranIntelManager(ManagerBase):
             cancel_greed=cancel_greed,
             hold_wall=hold_wall,
             need_detection=need_detection,
+            detection_ready=detection_ready,
             need_anti_air=need_anti_air,
             take_fast_third=take_fast_third,
-            transition_to_bio=self.transition_locked and self.active_build == TerranBuildId.BIO,
+            transition_to_bio=self.transition_locked and is_bio_style_build(self.active_build),
             transition_to_mech=self.transition_locked and self.active_build == TerranBuildId.MECH,
             force_attack=combat.force_attack,
             need_midgame_scout=need_midgame_scout,
             bank_scans=need_detection
             or scout_directive in {ScoutDirective.TECH_PATH_CHECK, ScoutDirective.HIDDEN_BASE_CHECK}
             or self.enemy_profile.pre_spire_suspected
+            or self.enemy_profile.tvp_plan in {TvPPlan.ORACLE_OPENING, TvPPlan.DARK_TEMPLAR}
             or drop_mission.refresh_required
             or (
                 memory_bias.scout_bias.scan_bank_early
@@ -349,6 +386,8 @@ class AdaptiveTerranIntelManager(ManagerBase):
             last_confirmed_scout=self.intel_controller.last_confirmed_scout(
                 self.ai.time, self.ai.enemy_race, self.enemy_profile.enemy_expansions
             ),
+            tvp_plan=self.enemy_profile.tvp_plan,
+            starport_branch=tvp_air_branch(self.enemy_profile),
             next_move_out=combat.next_move_out,
             harass_status=combat.harass_status,
             muta_safety_ready=combined_muta_safety,
@@ -358,6 +397,8 @@ class AdaptiveTerranIntelManager(ManagerBase):
             drop_status=drop_mission.status,
             drop_cooldown_until=drop_mission.cooldown_until,
             drop_cargo_size=drop_mission.cargo_size,
+            defensive_mines_ready=defensive_mines_ready,
+            vision_mines_ready=vision_mines_ready,
             memory_source=memory_bias.source,
             memory_confidence=memory_bias.confidence,
             opening_bias=memory_bias.opening_label,
@@ -376,12 +417,16 @@ class AdaptiveTerranIntelManager(ManagerBase):
             f"Build {build_label(self.active_build)} | Opener {build_label(self.opening_build)} | "
             f"Posture {self.response_state.combat_posture.value}\n"
             f"Scout {self.response_state.last_confirmed_scout} | Next {self.response_state.next_move_out}\n"
+            f"TvP {self.response_state.tvp_plan.value} | Air {self.response_state.starport_branch.value} | "
+            f"Detect {self.response_state.detection_ready}\n"
             f"Directive {self.response_state.scout_directive.value} | Harass {self.response_state.harass_directive.value}\n"
             f"Memory {self.response_state.memory_source} {self.response_state.memory_confidence:.2f} | "
             f"OpenBias {self.response_state.opening_bias} | ScoutBias {self.response_state.scout_bias} | "
             f"MemProd {self.response_state.memory_production_bias} | MemCombat {self.response_state.memory_combat_bias}\n"
             f"Drop {self.response_state.drop_phase.value} {drop_target_label(self.response_state.drop_target)} "
             f"Cargo {self.response_state.drop_cargo_size} | {self.response_state.drop_status}\n"
+            f"Mines D{self.response_state.defensive_mines_ready}/{self.response_state.production_demand.defensive_mine_target} "
+            f"V{self.response_state.vision_mines_ready}/{self.response_state.production_demand.vision_mine_target}\n"
             f"AA {self.response_state.need_anti_air} | MutaSafe {self.response_state.muta_safety_ready} | "
             f"{self.response_state.harass_status}"
         )
@@ -431,6 +476,37 @@ class AdaptiveTerranIntelManager(ManagerBase):
             last_seen = max(zone.last_scouted_center, zone.last_scouted_mineral_line)
             best = min(best, self.ai.time - last_seen)
         return best
+
+    def _mine_role_counts(self) -> tuple[int, int]:
+        mines = list(self.cache.own({UnitTypeId.WIDOWMINE, UnitTypeId.WIDOWMINEBURROWED}))
+        if not mines:
+            return 0, 0
+
+        defensive_anchors = ()
+        if hasattr(self, "knowledge"):
+            from terranbot.layout import TerranLayoutManager
+
+            layout = self.knowledge.get_manager(TerranLayoutManager)
+            if layout is not None and layout.ready and layout.profile is not None:
+                defensive_anchors = layout.profile.defensive_mine_positions
+
+        defensive_tags: set[int] = set()
+        for anchor in defensive_anchors:
+            for mine in mines:
+                if mine.distance_to(anchor) <= 3.5:
+                    defensive_tags.add(mine.tag)
+
+        vision_tags: set[int] = set()
+        for mine in mines:
+            if mine.tag in defensive_tags:
+                continue
+            if self.ai.watchtowers.closer_than(4, mine.position).exists:
+                vision_tags.add(mine.tag)
+                continue
+            if self.ai.start_location is not None and mine.distance_to(self.ai.start_location) > 20:
+                vision_tags.add(mine.tag)
+
+        return len(defensive_tags), len(vision_tags)
 
     def get_drop_mission(self) -> DropMission:
         return self.drop_mission
@@ -596,15 +672,49 @@ class AdaptiveTerranIntelManager(ManagerBase):
             self.intel_controller.observe(ThreatEvidenceKind.WORKER_RUSH, now, 60, "Worker rush confirmed")
         if proxy:
             self.intel_controller.observe(ThreatEvidenceKind.PROXY, now, 90, "Proxy pressure confirmed")
+        if enemy_race == Race.Protoss and proxy:
+            self.intel_controller.observe(ThreatEvidenceKind.PROXY_GATEWAY, now, 120, "Proxy gateway pressure")
 
         zergling_count = self.cache.enemy({UnitTypeId.ZERGLING}).amount
         baneling_count = self.cache.enemy({UnitTypeId.BANELING}).amount
         roach_count = self.cache.enemy({UnitTypeId.ROACH}).amount
         queen_count = max(self.cache.enemy({UnitTypeId.QUEEN}).amount, self.max_seen_queen_count)
         muta_count = self.cache.enemy({UnitTypeId.MUTALISK}).amount
+        stalker_count = self.cache.enemy({UnitTypeId.STALKER}).amount
+        oracle_count = self.cache.enemy({UnitTypeId.ORACLE}).amount
+        gateway_count = self.cache.enemy({UnitTypeId.GATEWAY, UnitTypeId.WARPGATE}).amount
+        medivac_seen = bool(self.seen_enemy_types.intersection({UnitTypeId.MEDIVAC}))
         main_staleness = self._zone_staleness(0)
         lair_seen = bool(self.seen_enemy_types.intersection({UnitTypeId.LAIR, UnitTypeId.HIVE, UnitTypeId.OVERSEER}))
         spire_seen = bool(self.seen_enemy_types.intersection({UnitTypeId.SPIRE, UnitTypeId.MUTALISK}))
+        twilight_seen = bool(self.seen_enemy_types.intersection({UnitTypeId.TWILIGHTCOUNCIL}))
+        robo_seen = bool(
+            self.seen_enemy_types.intersection(
+                {
+                    UnitTypeId.ROBOTICSFACILITY,
+                    UnitTypeId.ROBOTICSBAY,
+                    UnitTypeId.OBSERVER,
+                    UnitTypeId.IMMORTAL,
+                    UnitTypeId.WARPPRISM,
+                    UnitTypeId.COLOSSUS,
+                    UnitTypeId.DISRUPTOR,
+                }
+            )
+        )
+        stargate_seen = bool(
+            self.seen_enemy_types.intersection(
+                {
+                    UnitTypeId.STARGATE,
+                    UnitTypeId.ORACLE,
+                    UnitTypeId.PHOENIX,
+                    UnitTypeId.VOIDRAY,
+                    UnitTypeId.CARRIER,
+                    UnitTypeId.TEMPEST,
+                }
+            )
+        )
+        fleet_beacon_seen = bool(self.seen_enemy_types.intersection({UnitTypeId.FLEETBEACON, UnitTypeId.CARRIER, UnitTypeId.TEMPEST}))
+        dt_seen = bool(self.seen_enemy_types.intersection({UnitTypeId.DARKSHRINE, UnitTypeId.DARKTEMPLAR}))
 
         if enemy_race == Race.Zerg and now < 3 * 60 and rush_build in {
             EnemyRushBuild.Pool12,
@@ -622,6 +732,71 @@ class AdaptiveTerranIntelManager(ManagerBase):
             or (self.cache.enemy({UnitTypeId.ROACHWARREN}).exists and roach_count >= 1)
         ):
             self.intel_controller.observe(ThreatEvidenceKind.ROACH_BUST, now, 75, "Roach bust confirmed")
+
+        if enemy_race == Race.Zerg and baneling_count >= 6 and now < 8 * 60:
+            self.intel_controller.observe(ThreatEvidenceKind.BANE_HEAVY, now, 90, "Baneling-heavy ground pressure")
+
+        if enemy_race == Race.Protoss:
+            carrier_count = self.cache.enemy({UnitTypeId.CARRIER}).amount
+            tempest_count = self.cache.enemy({UnitTypeId.TEMPEST}).amount
+            voidray_count = self.cache.enemy({UnitTypeId.VOIDRAY}).amount
+            oracle_opening = oracle_count > 0 or (
+                stargate_seen
+                and now < 6 * 60
+                and expansions <= 2
+                and carrier_count == 0
+                and tempest_count == 0
+                and voidray_count == 0
+            )
+            one_base_blink = (
+                now < 6.5 * 60
+                and expansions <= 2
+                and twilight_seen
+                and stalker_count >= 4
+                and not dt_seen
+                and not oracle_opening
+            )
+            robo_macro = (
+                robo_seen
+                and expansions >= 2
+                and not proxy
+                and not one_base_blink
+                and not dt_seen
+            )
+            dt_suspected = (
+                now >= 4 * 60
+                and now < 6.5 * 60
+                and expansions <= 2
+                and twilight_seen
+                and not dt_seen
+                and not one_base_blink
+                and not oracle_opening
+                and not robo_seen
+                and not stargate_seen
+                and stalker_count <= 3
+            )
+            skytoss_pivot = (
+                carrier_count > 0
+                or tempest_count > 0
+                or (fleet_beacon_seen and stargate_seen)
+                or (voidray_count >= 2 and stargate_seen)
+                or macro_build in {EnemyMacroBuild.Tempests, EnemyMacroBuild.Carriers}
+            )
+
+            if one_base_blink:
+                self.intel_controller.observe(ThreatEvidenceKind.ONE_BASE_BLINK, now, 120, "One-base blink pressure")
+            if oracle_opening:
+                self.intel_controller.observe(ThreatEvidenceKind.ORACLE_OPENING, now, 120, "Oracle opening confirmed")
+            if dt_seen or macro_build == EnemyMacroBuild.DarkTemplars:
+                self.intel_controller.observe(ThreatEvidenceKind.DARK_TEMPLAR, now, 180, "Dark templar tech confirmed")
+            elif dt_suspected:
+                self.intel_controller.observe(ThreatEvidenceKind.DARK_TEMPLAR, now, 75, "Dark templar tech suspected")
+            if robo_macro:
+                self.intel_controller.observe(ThreatEvidenceKind.ROBO_MACRO, now, 150, "Robo macro confirmed")
+            if expansions >= 3 and now < 5 * 60:
+                self.intel_controller.observe(ThreatEvidenceKind.FAST_THIRD, now, 150, "Fast Protoss third confirmed")
+            if skytoss_pivot:
+                self.intel_controller.observe(ThreatEvidenceKind.SKYTOSS_PIVOT, now, 180, "Skytoss pivot confirmed")
 
         if enemy_race == Race.Zerg and expansions >= 3 and now < 5 * 60:
             self.intel_controller.observe(ThreatEvidenceKind.GREEDY_HATCH, now, 120, "Greedy hatch confirmed")
@@ -705,7 +880,16 @@ class AdaptiveTerranIntelManager(ManagerBase):
         ).amount >= 3:
             self.intel_controller.observe(ThreatEvidenceKind.TANK_AIR_TVT, now, 180, "Tank air TvT confirmed")
 
-        if enemy_race in {Race.Protoss, Race.Terran} and now > 150 and now < 6 * 60 and expansions <= 2 and gases >= 2 and not fast_air and not cloak_tech:
+        if enemy_race == Race.Terran and (
+            self.cache.enemy({UnitTypeId.MEDIVAC}).exists or medivac_seen
+        ):
+            self.intel_controller.observe(ThreatEvidenceKind.ENEMY_DROP_HARASS, now, 90, "Enemy medivac pressure")
+
+        if enemy_race == Race.Protoss:
+            protoss_tech_resolved = self.intel_controller.tvp_plan(now) != TvPPlan.UNKNOWN
+            if now > 150 and now < 6 * 60 and expansions <= 2 and gases >= 2 and not protoss_tech_resolved:
+                self.intel_controller.observe(ThreatEvidenceKind.UNRESOLVED_TECH, now, 45, "Protoss tech unresolved")
+        elif enemy_race == Race.Terran and now > 150 and now < 6 * 60 and expansions <= 2 and gases >= 2 and not fast_air and not cloak_tech:
             self.intel_controller.observe(ThreatEvidenceKind.UNRESOLVED_TECH, now, 45, "Tech unresolved")
         if (
             enemy_race == Race.Zerg
@@ -733,6 +917,18 @@ class AdaptiveTerranIntelManager(ManagerBase):
                 or self.intel_controller.has(ThreatEvidenceKind.LING_FLOOD, now)
                 or self.intel_controller.has(ThreatEvidenceKind.POOL_FIRST, now)
             )
+        elif enemy_race == Race.Protoss:
+            one_base_all_in = now < 6 * 60 and (
+                self.intel_controller.has(ThreatEvidenceKind.PROXY_GATEWAY, now)
+                or self.intel_controller.has(ThreatEvidenceKind.ONE_BASE_BLINK, now)
+                or rush_build in {
+                    EnemyRushBuild.AdeptRush,
+                    EnemyRushBuild.Zealots,
+                    EnemyRushBuild.ProxyZealots,
+                    EnemyRushBuild.ProxyRobo,
+                    EnemyRushBuild.RoboRush,
+                }
+            )
         else:
             one_base_all_in = now < 5.5 * 60 and rush_build in {
                 EnemyRushBuild.OneBaseRax,
@@ -741,7 +937,18 @@ class AdaptiveTerranIntelManager(ManagerBase):
                 EnemyRushBuild.AdeptRush,
                 EnemyRushBuild.Zealots,
             }
-        if one_base_all_in or self.build_detector.rush_detected and now < 6 * 60:
+        if (
+            one_base_all_in
+            or (self.build_detector.rush_detected and now < 6 * 60)
+            or (
+                enemy_race == Race.Protoss
+                and self.intel_controller.tvp_plan(now) in {
+                    TvPPlan.ORACLE_OPENING,
+                    TvPPlan.DARK_TEMPLAR,
+                }
+                and now < 6 * 60
+            )
+        ):
             self.intel_controller.observe(ThreatEvidenceKind.EARLY_PRESSURE, now, 75, "Early pressure detected")
 
         fast_expand = False
@@ -752,7 +959,10 @@ class AdaptiveTerranIntelManager(ManagerBase):
 
         greedy_third = expansions >= 3 and now < 5 * 60
         if greedy_third:
-            self.intel_controller.observe(ThreatEvidenceKind.GREEDY_HATCH, now, 120, "Third base timing confirmed")
+            if enemy_race == Race.Zerg:
+                self.intel_controller.observe(ThreatEvidenceKind.GREEDY_HATCH, now, 120, "Third base timing confirmed")
+            elif enemy_race == Race.Protoss:
+                self.intel_controller.observe(ThreatEvidenceKind.FAST_THIRD, now, 120, "Fast Protoss third confirmed")
 
         ling_bane_muta = enemy_race == Race.Zerg and (
             self.intel_controller.has(ThreatEvidenceKind.SPIRE_MUTA, now)
@@ -772,12 +982,15 @@ class AdaptiveTerranIntelManager(ManagerBase):
             ground_flood=ground_flood,
             early_pressure=self.intel_controller.has(ThreatEvidenceKind.EARLY_PRESSURE, now),
             tank_air_tvt=self.intel_controller.has(ThreatEvidenceKind.TANK_AIR_TVT, now),
+            enemy_drop_harass=self.intel_controller.has(ThreatEvidenceKind.ENEMY_DROP_HARASS, now),
             ling_bane_muta=ling_bane_muta,
+            bane_heavy=self.intel_controller.has(ThreatEvidenceKind.BANE_HEAVY, now),
             unresolved_tech=self.intel_controller.has(ThreatEvidenceKind.UNRESOLVED_TECH, now),
             pre_spire_suspected=self.intel_controller.has(ThreatEvidenceKind.PRE_SPIRE_SUSPECTED, now),
             main_tech_stale=main_staleness > 35,
             enemy_expansions=expansions,
             enemy_gases=gases,
             tvz_plan=self.intel_controller.tvz_plan(now),
+            tvp_plan=self.intel_controller.tvp_plan(now),
             evidence=evidence,
         )
